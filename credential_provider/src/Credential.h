@@ -3,21 +3,25 @@
 #include <windows.h>
 #include <objidl.h>
 #include <credentialprovider.h>
+#include <memory>
 #include <string>
 
 namespace NfcAuth
 {
     class IAuthService;
+    struct SyncConsumeState;
     class Provider;
 
-    class Credential final : public IConnectableCredentialProviderCredential
+    class Credential final : public IConnectableCredentialProviderCredential,
+                             public ICredentialProviderCredential2
     {
     public:
-        explicit Credential(IAuthService* authService = nullptr) noexcept;
+        explicit Credential(std::shared_ptr<IAuthService> authService = {}) noexcept;
 
         IFACEMETHODIMP QueryInterface(REFIID riid, void** object) override;
         IFACEMETHODIMP_(ULONG) AddRef() override;
         IFACEMETHODIMP_(ULONG) Release() override;
+        IFACEMETHODIMP GetUserSid(LPWSTR* sid) override;
 
         IFACEMETHODIMP Advise(ICredentialProviderCredentialEvents* events) override;
         IFACEMETHODIMP UnAdvise() override;
@@ -49,6 +53,8 @@ namespace NfcAuth
 
         void SetUsageScenario(CREDENTIAL_PROVIDER_USAGE_SCENARIO scenario) noexcept;
         void SetUserArray(ICredentialProviderUserArray* users) noexcept;
+        HRESULT SetCredentialUser(ICredentialProviderUser* user) noexcept;
+        bool MatchesUser(const std::wstring& identity) const noexcept;
 
         // Set by the owning provider; cleared before it releases this object.
         void SetOwner(Provider* owner) noexcept;
@@ -64,6 +70,7 @@ namespace NfcAuth
         void StartPendingWorker() noexcept;
         void ApplyStatusResult(struct PipeResult result) noexcept;
         void ApplyConsumeResult(const std::string& nonce, struct PipeResult result) noexcept;
+        bool ApplyConsumeResultLocked(const std::string& nonce, const PipeResult& result);
         void SetDisplayStatus(const wchar_t* status, bool passwordVisible) noexcept;
         void RequestAutoLogon() noexcept;
         bool ArmAutoLogonLocked(const std::wstring& tapUser, const std::wstring& storedUser,
@@ -78,11 +85,14 @@ namespace NfcAuth
                                   const wchar_t* text) noexcept;
 
         LONG refCount_;
-        IAuthService* authService_;
+        std::shared_ptr<IAuthService> authService_;
         CRITICAL_SECTION lock_;
         bool lockInitialized_;
         CREDENTIAL_PROVIDER_USAGE_SCENARIO scenario_;
         ICredentialProviderUserArray* users_;
+        std::wstring userIdentity_;
+        std::wstring userAccountName_;
+        std::wstring userSid_;
         ICredentialProviderCredentialEvents* events_;
         IStream* eventsStream_;
         ICredentialProviderCredentialEvents* workerEvents_;
@@ -117,6 +127,7 @@ namespace NfcAuth
         bool consumeRequested_;
         bool consumeInFlight_;
         std::string requestedNonce_;
+        std::weak_ptr<SyncConsumeState> timedOutConsume_;
         bool consumeDone_;
         bool consumeSucceeded_;
         bool consumed_;

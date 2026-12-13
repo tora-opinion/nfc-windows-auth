@@ -95,10 +95,11 @@ def parse_express_card_response(response: bytes) -> Optional[Tuple[bytes, bytes]
             if len(value) < 3:
                 raise ReaderProtocolError('Truncated transceive status')
             status_word = value[-2:]
-            if status_word == b'\x64\x00':
+            # A valid transceive failure usually means the card moved away or
+            # did not answer before the polling timeout. Keep polling; malformed
+            # TLV framing and truncated status values are still protocol errors.
+            if status_word != b'\x90\x00':
                 no_card = True
-            elif status_word != b'\x90\x00':
-                raise ReaderProtocolError('Transceive command failed')
 
         if tag == 0x97:
             # SENSF_RES: length, response code, IDm[8], PMm[8], ...
@@ -184,6 +185,11 @@ class RCS300:
             )
             if self.ep_out is None or self.ep_in is None:
                 raise ReaderProtocolError('RC-S300 USB endpoints not found')
+            for endpoint in (self.ep_in, self.ep_out):
+                try:
+                    self.dev.clear_halt(endpoint)
+                except (usb.core.USBError, NotImplementedError, ValueError):
+                    pass
             return True
         except ReaderError:
             self.close()
@@ -210,6 +216,12 @@ class RCS300:
             except usb.core.USBError:
                 # A detached device may reject release during reconnect.
                 pass
+            finally:
+                try:
+                    usb.util.dispose_resources(dev)
+                except usb.core.USBError:
+                    # Dispose what PyUSB can even when the device is detached.
+                    pass
 
     def _ccid_escape(self, data: bytes, timeout: int = 2000) -> bytes:
         """Send a CCID PC_to_RDR_Escape command and validate its response."""
@@ -301,7 +313,7 @@ class RCS300:
         try:
             # Clear any stale session first; with none open the reader may report failure
             self._manage_session(0x82)
-        except ReaderProtocolError:
+        except (ReaderProtocolError, ReaderTimeout):
             pass
         time.sleep(0.01)
 

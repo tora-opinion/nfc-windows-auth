@@ -252,22 +252,44 @@ if ($existingService -and $existingService.Status -ne 'Stopped') {
     Stop-Service -Name $serviceName -Force
     Write-Note "Stopped $serviceName"
 }
-if (Test-Path -LiteralPath $dllTarget) {
-    & regsvr32.exe /s /u $dllTarget
-    Write-Note 'Unregistered the previously installed DLL'
-}
 
 Write-Step 'Installing the Credential Provider'
+$dllStaged = "$dllTarget.installing"
+$dllBackup = "$dllTarget.previous"
+$hadTarget = Test-Path -LiteralPath $dllTarget
+$providerInstalled = $false
+foreach ($leftover in @($dllStaged, $dllBackup)) {
+    if (Test-Path -LiteralPath $leftover) { Remove-Item -LiteralPath $leftover -Force }
+}
+Copy-Item -LiteralPath $dllSource -Destination $dllStaged -Force
 try {
-    Copy-Item -LiteralPath $dllSource -Destination $dllTarget -Force
+    # A loaded DLL cannot be overwritten, but it can usually be renamed on the same volume.
+    if ($hadTarget) { Move-Item -LiteralPath $dllTarget -Destination $dllBackup -Force }
+    Move-Item -LiteralPath $dllStaged -Destination $dllTarget -Force
+    & regsvr32.exe /s $dllTarget | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "regsvr32 failed with exit code $LASTEXITCODE." }
+    $providerInstalled = $true
+    Write-Note "Registered $dllTarget"
 }
 catch {
-    throw ("The DLL is in use and could not be replaced. Sign out or reboot, " +
-           "then run this script again. ($($_.Exception.Message))")
+    $installError = $_
+    if ($hadTarget -and (Test-Path -LiteralPath $dllBackup)) {
+        Remove-Item -LiteralPath $dllTarget -Force -ErrorAction SilentlyContinue
+        try {
+            Move-Item -LiteralPath $dllBackup -Destination $dllTarget -Force
+            & regsvr32.exe /s $dllTarget | Out-Null
+        }
+        catch { Write-Note "Could not restore the previous provider: $($_.Exception.Message)" }
+    }
+    throw $installError
 }
-& regsvr32.exe /s $dllTarget
-if ($LASTEXITCODE -ne 0) { throw "regsvr32 failed with exit code $LASTEXITCODE." }
-Write-Note "Registered $dllTarget"
+finally {
+    Remove-Item -LiteralPath $dllStaged -Force -ErrorAction SilentlyContinue
+    if ($providerInstalled -and (Test-Path -LiteralPath $dllBackup)) {
+        try { Remove-Item -LiteralPath $dllBackup -Force }
+        catch { Write-Note 'The old provider copy will be replaced at the next sign-out or reboot.' }
+    }
+}
 
 Write-Step 'Copying the service to a protected location'
 foreach ($subdirectory in @('src', 'tools')) {
@@ -303,15 +325,19 @@ Copy-Item -Path (Join-Path $repoRoot 'tools\*.py') -Destination (Join-Path $inst
 Write-Note "Installed to $installRoot"
 
 Write-Step 'Installing the reader service'
-$serviceArguments = $python.Prefix + @($serviceScript, '--startup', 'auto', 'install')
+$serviceCommand = if (Get-Service -Name $serviceName -ErrorAction SilentlyContinue) { 'update' } else { 'install' }
+$serviceArguments = $python.Prefix + @($serviceScript, '--startup', 'auto', $serviceCommand)
 & $python.Path @serviceArguments
-if ($LASTEXITCODE -ne 0) {
-    $serviceArguments = $python.Prefix + @($serviceScript, '--startup', 'auto', 'update')
-    & $python.Path @serviceArguments
-    if ($LASTEXITCODE -ne 0) { throw "Installing $serviceName failed with exit code $LASTEXITCODE." }
-}
+if ($LASTEXITCODE -ne 0) { throw "Configuring $serviceName ($serviceCommand) failed with exit code $LASTEXITCODE." }
 Start-Service -Name $serviceName
-Write-Note "$serviceName is $((Get-Service -Name $serviceName).Status)"
+$runningService = Get-Service -Name $serviceName
+$runningService.WaitForStatus('Running', [TimeSpan]::FromSeconds(15))
+Start-Sleep -Seconds 2
+$runningService.Refresh()
+if ($runningService.Status -ne 'Running') {
+    throw "$serviceName did not stay running (status: $($runningService.Status)). See C:\ProgramData\NfcAuth\service.log."
+}
+Write-Note "$serviceName is Running"
 
 Write-Step 'Retiring the previous setup'
 $legacyCpKey = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Authentication\Credential Providers\$legacyClsid"

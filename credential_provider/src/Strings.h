@@ -4,9 +4,7 @@
 
 namespace NfcAuth
 {
-    // Shown as the tile's headline. "Suica" names the Express Card the reader
-    // talks to; the artwork deliberately avoids JR East's logo and mascot.
-    inline constexpr wchar_t kTileLabel[] = L"iPhone (Suica) でサインイン";
+    inline constexpr wchar_t kTileLabel[] = L"iPhone でサインイン (Windows Hello)";
     inline constexpr wchar_t kPasswordFieldLabel[] = L"パスワード";
     inline constexpr wchar_t kSubmitFieldLabel[] = L"送信";
     inline constexpr wchar_t kStatusPrompt[] = L"iPhone をリーダーにかざしてください";

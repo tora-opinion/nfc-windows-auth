@@ -68,6 +68,16 @@ def test_express_card_parser_treats_no_card_status_as_empty():
     assert parse_express_card_response(b'\xC0\x03\x00\x64\x00') is None
 
 
+@pytest.mark.parametrize('status_word', [
+    b'\x64\x00',  # No response before the transceive timeout.
+    b'\x64\x01',  # Other timeout-like transceive status.
+    b'\x6F\x00',  # Reader reported a transceive failure.
+])
+def test_express_card_parser_treats_transceive_failures_as_no_card(status_word):
+    assert parse_express_card_response(b'\xC0\x03\x00' + status_word) is None
+
+
 def test_express_card_parser_rejects_short_sensf_response():
     with pytest.raises(ReaderProtocolError):
         parse_express_card_response(b'\x97\x02\x02\x01')
+

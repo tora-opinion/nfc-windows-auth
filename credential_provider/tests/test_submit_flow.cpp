@@ -45,20 +45,26 @@ namespace
         return snapshot;
     }
 
-    void TestSuccessfulConsumeProducesSerializationAndWipesPassword()
+    void TestSuccessfulConsumeProducesSerializationAndWipesPassword(bool armed)
     {
         FakeAuthService service;
         service.status.kind = PipeResultKind::Tap;
         service.consumeResult.kind = PipeResultKind::Consumed;
         assert(service.QueryStatus().kind == PipeResultKind::Tap);
         SubmitSnapshot snapshot = CurrentTap("0123456789abcdef0123456789abcdef");
+        snapshot.autoLogonArmed = armed;
 
         SubmitDecision first = DecideSubmission(snapshot);
-        assert(first.action == SubmitAction::RequestConsume);
+        assert(first.action == (armed ? SubmitAction::ConsumeSynchronously
+                                     : SubmitAction::RequestConsume));
         assert(first.nonce == snapshot.currentNonce);
+        snapshot.pendingNonce = first.nonce;
+        snapshot.consumeInFlight = true;
+        assert(DecideSubmission(snapshot).action == SubmitAction::WaitForConsume);
         const PipeResult consume = service.Consume(first.nonce);
         assert(IsConsumeAccepted(consume));
 
+        snapshot.consumeInFlight = false;
         snapshot.consumeDone = true;
         snapshot.consumeSucceeded = IsConsumeAccepted(consume);
         snapshot.consumed = snapshot.consumeSucceeded;
@@ -82,7 +88,7 @@ namespace
         assert(service.consumeCalls == 1);
     }
 
-    void TestConsumeFailuresNeverSerialize()
+    void TestConsumeFailuresNeverSerialize(bool armed)
     {
         const PipeResult failures[] =
         {
@@ -96,8 +102,10 @@ namespace
             FakeAuthService service;
             service.consumeResult = failure;
             SubmitSnapshot snapshot = CurrentTap("0123456789abcdef0123456789abcdef");
+            snapshot.autoLogonArmed = armed;
             const SubmitDecision initial = DecideSubmission(snapshot);
-            assert(initial.action == SubmitAction::RequestConsume);
+            assert(initial.action == (armed ? SubmitAction::ConsumeSynchronously
+                                           : SubmitAction::RequestConsume));
             const PipeResult consumed = service.Consume(initial.nonce);
             assert(!IsConsumeAccepted(consumed));
 
@@ -119,16 +127,41 @@ namespace
         }
     }
 
-    void TestEmptyPasswordDoesNotConsume()
+    void TestConsumeRequiresLiveTapAndPassword(bool armed)
     {
-        FakeAuthService service;
         SubmitSnapshot snapshot = CurrentTap("0123456789abcdef0123456789abcdef");
+        snapshot.autoLogonArmed = armed;
         snapshot.passwordPresent = false;
-        const SubmitDecision decision = DecideSubmission(snapshot);
-        assert(decision.action == SubmitAction::PasswordRequired);
-        if (decision.action == SubmitAction::RequestConsume)
-            service.Consume(decision.nonce);
-        assert(service.consumeCalls == 0);
+        assert(DecideSubmission(snapshot).action == SubmitAction::PasswordRequired);
+        snapshot.passwordPresent = true;
+        snapshot.tapCurrent = false;
+        assert(DecideSubmission(snapshot).action == SubmitAction::NoTap);
+    }
+
+    void TestArmingDoesNotDuplicateWorkerConsume()
+    {
+        SubmitSnapshot snapshot = CurrentTap("0123456789abcdef0123456789abcdef");
+        const SubmitDecision queued = DecideSubmission(snapshot);
+        assert(queued.action == SubmitAction::RequestConsume);
+        snapshot.autoLogonArmed = true;
+        snapshot.pendingNonce = queued.nonce;
+        snapshot.consumeRequested = true;
+        assert(DecideSubmission(snapshot).action == SubmitAction::WaitForConsume);
+        snapshot.consumeRequested = false;
+        snapshot.consumeInFlight = true;
+        assert(DecideSubmission(snapshot).action == SubmitAction::WaitForConsume);
+    }
+
+    void TestRepeatedTapPollPreservesCurrentArm()
+    {
+        constexpr std::string_view nonce = "0123456789abcdef0123456789abcdef";
+        assert(ShouldPreserveArmedTap(true, true, nonce, nonce));
+        assert(ShouldPreserveArmedTap(true, true, nonce, std::nullopt));
+        assert(!ShouldPreserveArmedTap(true, true, nonce, std::string_view{}));
+        assert(!ShouldPreserveArmedTap(true, false, nonce, nonce));
+        assert(!ShouldPreserveArmedTap(false, true, nonce, nonce));
+        assert(!ShouldPreserveArmedTap(true, true, nonce,
+                                       "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
     }
 
     void TestNewTapDoesNotReuseOlderPendingNonce()
@@ -151,9 +184,14 @@ namespace
 
 int main()
 {
-    TestSuccessfulConsumeProducesSerializationAndWipesPassword();
-    TestConsumeFailuresNeverSerialize();
-    TestEmptyPasswordDoesNotConsume();
+    for (bool armed : { false, true })
+    {
+        TestSuccessfulConsumeProducesSerializationAndWipesPassword(armed);
+        TestConsumeFailuresNeverSerialize(armed);
+        TestConsumeRequiresLiveTapAndPassword(armed);
+    }
+    TestArmingDoesNotDuplicateWorkerConsume();
+    TestRepeatedTapPollPreservesCurrentArm();
     TestNewTapDoesNotReuseOlderPendingNonce();
     return 0;
 }

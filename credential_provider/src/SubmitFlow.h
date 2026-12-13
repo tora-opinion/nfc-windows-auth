@@ -4,6 +4,7 @@
 
 #include <string>
 #include <string_view>
+#include <optional>
 
 namespace NfcAuth
 {
@@ -12,6 +13,7 @@ namespace NfcAuth
         NoTap,
         PasswordRequired,
         RequestConsume,
+        ConsumeSynchronously,
         WaitForConsume,
         ConsumeFailed,
         Serialize
@@ -21,6 +23,7 @@ namespace NfcAuth
     {
         bool tapCurrent = false;
         bool passwordPresent = false;
+        bool autoLogonArmed = false;
         bool consumed = false;
         bool consumeDone = false;
         bool consumeSucceeded = false;
@@ -37,6 +40,9 @@ namespace NfcAuth
     };
 
     SubmitDecision DecideSubmission(const SubmitSnapshot& snapshot);
+    bool ShouldPreserveArmedTap(bool autoLogonArmed, bool tapCurrent,
+                                std::string_view currentNonce,
+                                std::optional<std::string_view> observedNonce) noexcept;
     bool IsConsumeAccepted(const PipeResult& result) noexcept;
     bool TakePasswordForSerialization(const SubmitDecision& decision,
                                      std::wstring& storedPassword,

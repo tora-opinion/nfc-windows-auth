@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <string_view>
 #ifdef NFC_AUTH_TESTING
@@ -53,6 +54,18 @@ namespace NfcAuth
     };
 
     IAuthService& DefaultAuthService() noexcept;
+
+    struct SyncConsumeState;
+    struct SyncConsumeResult
+    {
+        PipeResult result;
+        // A timed-out call may still be using this tap. Never accept its late result.
+        std::weak_ptr<SyncConsumeState> pending;
+    };
+
+    SyncConsumeResult ConsumeOnHelperThread(const std::shared_ptr<IAuthService>& service,
+                                            std::string_view nonce,
+                                            std::uint32_t timeoutMs = 3000) noexcept;
 
     // Shared by production and parser tests so the nonce is validated without normalization.
     bool BuildConsumeRequest(std::string_view nonce, std::string* request) noexcept;

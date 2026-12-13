@@ -30,10 +30,19 @@ namespace NfcAuth
         }
         else
         {
-            decision.action = SubmitAction::RequestConsume;
+            decision.action = snapshot.autoLogonArmed
+                ? SubmitAction::ConsumeSynchronously : SubmitAction::RequestConsume;
             decision.nonce.assign(snapshot.currentNonce);
         }
         return decision;
+    }
+
+    bool ShouldPreserveArmedTap(bool autoLogonArmed, bool tapCurrent,
+                                std::string_view currentNonce,
+                                std::optional<std::string_view> observedNonce) noexcept
+    {
+        return autoLogonArmed && tapCurrent && !currentNonce.empty() &&
+            (!observedNonce || *observedNonce == currentNonce);
     }
 
     bool IsConsumeAccepted(const PipeResult& result) noexcept

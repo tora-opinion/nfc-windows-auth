@@ -86,3 +86,5 @@ add_test(NAME kerb_pack COMMAND $<TARGET_FILE:test_kerb_pack>)
 add_test(NAME pipe_client_parse COMMAND $<TARGET_FILE:test_pipe_client_parse>)
 add_test(NAME submit_flow COMMAND $<TARGET_FILE:test_submit_flow>)
 add_test(NAME stored_credential COMMAND $<TARGET_FILE:test_stored_credential>)
+set_tests_properties(kerb_pack pipe_client_parse submit_flow stored_credential
+    PROPERTIES ENVIRONMENT "NFCAUTH_DIAG_OFF=1")

@@ -1,4 +1,6 @@
 #include "PipeClient.h"
+#include "Diag.h"
+#include "Module.h"
 
 #include <windows.h>
 #include <algorithm>
@@ -586,6 +588,9 @@ namespace NfcAuth
 
             if (!WaitNamedPipeW(pipeName, kConnectTimeoutMs))
             {
+                const DWORD error = GetLastError();
+                DiagLog(L"PipeClient WaitNamedPipeW failed tid=%lu get_last_error=%lu",
+                        GetCurrentThreadId(), error);
                 SetFailure(failure, PipeResultKind::ServiceUnavailable, L"connect_timeout");
                 return false;
             }
@@ -595,6 +600,9 @@ namespace NfcAuth
                                       SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
             if (pipe == INVALID_HANDLE_VALUE)
             {
+                const DWORD error = GetLastError();
+                DiagLog(L"PipeClient CreateFileW failed tid=%lu get_last_error=%lu",
+                        GetCurrentThreadId(), error);
                 SetFailure(failure, PipeResultKind::ServiceUnavailable, L"connect_failed");
                 return false;
             }
@@ -735,16 +743,156 @@ namespace NfcAuth
         }
     }
 
+    namespace
+    {
+        struct ThreadTokenInfo
+        {
+            DWORD tid = GetCurrentThreadId();
+            DWORD openError = ERROR_SUCCESS;
+            DWORD levelError = ERROR_SUCCESS;
+            int level = -1;
+        };
+
+        ThreadTokenInfo CurrentThreadTokenInfo() noexcept
+        {
+            ThreadTokenInfo info;
+            HANDLE token = nullptr;
+            if (!OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &token))
+            {
+                info.openError = GetLastError();
+                return info;
+            }
+            ScopedHandle closeToken(token);
+            SECURITY_IMPERSONATION_LEVEL level{};
+            DWORD bytes = 0;
+            if (GetTokenInformation(token, TokenImpersonationLevel, &level, sizeof(level), &bytes))
+                info.level = static_cast<int>(level);
+            else
+                info.levelError = GetLastError();
+            return info;
+        }
+
+        void LogThreadToken(const wchar_t* role, const ThreadTokenInfo& info) noexcept
+        {
+            DiagLog(L"sync_consume %s tid=%lu OpenThreadToken=%u open_error=%lu "
+                    L"ImpersonationLevel=%d level_error=%lu",
+                    role, info.tid, info.openError == ERROR_SUCCESS ? 1u : 0u,
+                    info.openError, info.level, info.levelError);
+        }
+    }
+
+    struct SyncConsumeState
+    {
+        std::shared_ptr<IAuthService> service;
+        std::string nonce;
+        PipeResult result;
+        ThreadTokenInfo caller;
+        HMODULE module = nullptr;
+    };
+
+    namespace
+    {
+        using ConsumeRef = std::shared_ptr<SyncConsumeState>;
+
+        DWORD WINAPI RunSyncConsume(void* context) noexcept
+        {
+            HMODULE module;
+            {
+                std::unique_ptr<ConsumeRef> ref(static_cast<ConsumeRef*>(context));
+                SyncConsumeState& state = **ref;
+                module = state.module;
+                // The caller may not have access to the diagnostic file.
+                if (!DiagDisabled())
+                {
+                    LogThreadToken(L"caller", state.caller);
+                    LogThreadToken(L"helper", CurrentThreadTokenInfo());
+                }
+                state.result = state.service->Consume(state.nonce);
+            }
+#ifndef NFC_AUTH_TESTING
+            ModuleWorkerStopped();
+#endif
+            if (module) FreeLibraryAndExitThread(module, 0);
+            return 0;
+        }
+    }
+
+    SyncConsumeResult ConsumeOnHelperThread(const std::shared_ptr<IAuthService>& service,
+                                            std::string_view nonce,
+                                            std::uint32_t timeoutMs) noexcept
+    {
+        SyncConsumeResult outcome;
+        outcome.result.kind = PipeResultKind::ServiceUnavailable;
+        if (!service) return outcome;
+
+        ConsumeRef state;
+        ConsumeRef* threadRef;
+        try
+        {
+            state = std::make_shared<SyncConsumeState>();
+            state->service = service;
+            state->nonce.assign(nonce);
+            if (!DiagDisabled()) state->caller = CurrentThreadTokenInfo();
+            threadRef = new ConsumeRef(state);
+        }
+        catch (...) { return outcome; }
+
+#ifndef NFC_AUTH_TESTING
+        // Keep the DLL and its static service alive even after a timeout and
+        // release of the last credential. The test harness runs in an EXE.
+        if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, kPipeName, &state->module))
+        {
+            DiagLog(L"sync_consume GetModuleHandleExW failed get_last_error=%lu", GetLastError());
+            delete threadRef;
+            return outcome;
+        }
+        ModuleWorkerStarted();
+#endif
+        ScopedHandle thread(CreateThread(nullptr, 0, RunSyncConsume, threadRef, 0, nullptr));
+        if (!thread.get())
+        {
+            const DWORD error = GetLastError();
+            delete threadRef;
+#ifndef NFC_AUTH_TESTING
+            ModuleWorkerStopped();
+            FreeLibrary(state->module);
+#endif
+            DiagLog(L"sync_consume CreateThread failed get_last_error=%lu", error);
+            return outcome;
+        }
+
+        const DWORD wait = WaitForSingleObject(thread.get(), timeoutMs);
+        if (wait == WAIT_OBJECT_0)
+            outcome.result = std::move(state->result);
+        else
+        {
+            const DWORD error = wait == WAIT_FAILED ? GetLastError() : ERROR_SUCCESS;
+            outcome.pending = state;
+            DiagLog(L"sync_consume wait=%lu get_last_error=%lu", wait, error);
+        }
+        return outcome;
+    }
+
     PipeResult ParseStatusResponse(std::string_view json) noexcept
     {
         try { return ParseResponse(json, false); }
-        catch (...) { PipeResult result; result.error = L"bad_response"; return result; }
+        catch (...)
+        {
+            PipeResult result;
+            try { result.error = L"bad_response"; } catch (...) { }
+            return result;
+        }
     }
 
     PipeResult ParseConsumeResponse(std::string_view json) noexcept
     {
         try { return ParseResponse(json, true); }
-        catch (...) { PipeResult result; result.error = L"bad_response"; return result; }
+        catch (...)
+        {
+            PipeResult result;
+            try { result.error = L"bad_response"; } catch (...) { }
+            return result;
+        }
     }
 
     PipeResult PipeClient::QueryStatus() noexcept

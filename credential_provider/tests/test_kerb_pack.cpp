@@ -50,6 +50,18 @@ namespace
 
         buffer = nullptr;
         size = 0;
+        assert(PackKerbLogon(L"MicrosoftAccount", L"suger.sabu@outlook.jp",
+                             L"stored-secret", KerbScenario::Logon,
+                             &buffer, &size) == S_OK);
+        packed = reinterpret_cast<KERB_INTERACTIVE_UNLOCK_LOGON*>(buffer);
+        assert(packed->Logon.MessageType == KerbInteractiveLogon);
+        assert(ReadString(buffer, size, packed->Logon.LogonDomainName) == L"MicrosoftAccount");
+        assert(ReadString(buffer, size, packed->Logon.UserName) == L"suger.sabu@outlook.jp");
+        assert(ReadString(buffer, size, packed->Logon.Password) == L"stored-secret");
+        SecureFreeKerbBuffer(buffer, size);
+
+        buffer = nullptr;
+        size = 0;
         assert(PackKerbLogon(L".", L"suger", L"pw", KerbScenario::Unlock,
                              &buffer, &size) == S_OK);
         packed = reinterpret_cast<KERB_INTERACTIVE_UNLOCK_LOGON*>(buffer);

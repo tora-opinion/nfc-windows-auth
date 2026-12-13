@@ -186,7 +186,7 @@ class PipeServer(threading.Thread):
     def _error_code(error):
         return getattr(error, 'winerror', None) or (error.args[0] if error.args else None)
 
-    def _create_pipe(self):
+    def _create_pipe(self, first=True):
         import pywintypes
         import win32pipe
         import win32security
@@ -207,7 +207,7 @@ class PipeServer(threading.Thread):
         first_instance = getattr(win32pipe, 'FILE_FLAG_FIRST_PIPE_INSTANCE', 0x00080000)
         return win32pipe.CreateNamedPipe(
             self.name,
-            win32pipe.PIPE_ACCESS_DUPLEX | first_instance,
+            win32pipe.PIPE_ACCESS_DUPLEX | (first_instance if first else 0),
             pipe_mode,
             win32pipe.PIPE_UNLIMITED_INSTANCES,
             MAX_MESSAGE_BYTES,
@@ -328,11 +328,22 @@ class PipeServer(threading.Thread):
         import win32file
         import win32pipe
 
+        pending = None
+        first = True
         while not self._stop_event.is_set():
-            pipe = None
+            pipe = pending
+            pending = None
             try:
-                pipe = self._create_pipe()
+                if pipe is None:
+                    pipe = self._create_pipe(first=first)
+                    first = False
                 if self._wait_for_client(pipe, win32pipe, pywintypes):
+                    # Keep a listening instance alive while this client is served, so a
+                    # second client never finds the pipe missing between connections.
+                    try:
+                        pending = self._create_pipe(first=False)
+                    except Exception:
+                        pending = None
                     self._serve_connection(pipe, win32file, win32pipe, pywintypes)
             except Exception:
                 self.logger.exception('Named pipe connection failed')

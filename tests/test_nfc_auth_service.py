@@ -183,3 +183,93 @@ def test_reader_loop_checks_stop_after_each_reader_call(monkeypatch, tmp_path):
     service.run_service()
 
     assert calls == ['open', 'close']
+
+
+def test_reader_reconnect_closes_and_resets_session_with_capped_backoff(
+    monkeypatch, tmp_path
+):
+    module = _load_service_module(monkeypatch)
+    calls = []
+
+    class Logger:
+        def info(self, *_args):
+            pass
+
+        def warning(self, *_args):
+            pass
+
+        def error(self, *_args):
+            pass
+
+        def exception(self, *_args):
+            pass
+
+    class PipeServer:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def start(self):
+            pass
+
+        def stop(self):
+            pass
+
+        def join(self, timeout=None):
+            pass
+
+        def is_alive(self):
+            return False
+
+    service = module.NfcAuthService([])
+    service.stop_event.wait = lambda delay: calls.append(('wait', delay)) or False
+
+    class Reader:
+        def __init__(self, _path):
+            self.dev = None
+            self.opens = 0
+
+        def open(self):
+            self.opens += 1
+            calls.append(('open', self.opens))
+            self.dev = object()
+            if self.opens == 7:
+                service.stop_event.set()
+
+        def start_session(self):
+            calls.append(('start_session', self.opens))
+
+        def poll_express_card(self, timeout_ms):
+            calls.append(('poll', self.opens, timeout_ms))
+            raise module.ReaderError('temporary transceive failure')
+
+        def end_session(self):
+            calls.append(('end_session', self.opens))
+
+        def close(self):
+            calls.append(('close', self.opens))
+            self.dev = None
+
+    monkeypatch.setattr(module, 'ensure_data_dir', lambda: tmp_path)
+    monkeypatch.setattr(module, 'setup_logging', lambda *_args: Logger())
+    monkeypatch.setattr(module, 'load_key', lambda: b'k' * 32)
+    monkeypatch.setattr(
+        module,
+        'load_settings',
+        lambda: {'tap_ttl_sec': 30, 'poll_interval_ms': 0},
+    )
+    monkeypatch.setattr(module, 'load_cards', lambda: {'registered': {}})
+    monkeypatch.setattr(module, 'find_libusb', lambda *_args: 'fake-libusb')
+    monkeypatch.setattr(module, 'PipeServer', PipeServer)
+    monkeypatch.setattr(module, 'RCS300', Reader)
+
+    service.run_service()
+
+    waits = [call[1] for call in calls if call[0] == 'wait']
+    assert waits == [1, 2, 4, 8, 16, 30]
+    for attempt in range(1, 7):
+        error_index = calls.index(('poll', attempt, 100))
+        assert calls[error_index + 1:error_index + 4] == [
+            ('end_session', attempt),
+            ('close', attempt),
+            ('wait', waits[attempt - 1]),
+        ]
