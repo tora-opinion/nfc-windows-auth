@@ -54,7 +54,6 @@ namespace NfcAuth
         void SetUsageScenario(CREDENTIAL_PROVIDER_USAGE_SCENARIO scenario) noexcept;
         void SetUserArray(ICredentialProviderUserArray* users) noexcept;
         HRESULT SetCredentialUser(ICredentialProviderUser* user) noexcept;
-        bool MatchesUser(const std::wstring& identity) const noexcept;
 
         // Set by the owning provider; cleared before it releases this object.
         void SetOwner(Provider* owner) noexcept;
@@ -91,7 +90,7 @@ namespace NfcAuth
         CREDENTIAL_PROVIDER_USAGE_SCENARIO scenario_;
         ICredentialProviderUserArray* users_;
         std::wstring userIdentity_;
-        std::wstring userAccountName_;
+        std::wstring localMachine_;
         std::wstring userSid_;
         ICredentialProviderCredentialEvents* events_;
         IStream* eventsStream_;

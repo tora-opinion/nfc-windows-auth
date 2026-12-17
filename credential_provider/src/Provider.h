@@ -3,7 +3,6 @@
 #include <windows.h>
 #include <objidl.h>
 #include <credentialprovider.h>
-#include <string>
 #include <vector>
 
 namespace NfcAuth
@@ -46,8 +45,6 @@ namespace NfcAuth
         ~Provider() noexcept;
         void ClearCredentials() noexcept;
         HRESULT EnsureCredentials() noexcept;
-        HRESULT StartRegisteredUserLookup() noexcept;
-        static DWORD WINAPI RegisteredUserLookupEntry(void* context) noexcept;
 
         LONG refCount_;
         CREDENTIAL_PROVIDER_USAGE_SCENARIO scenario_;
@@ -55,15 +52,6 @@ namespace NfcAuth
         UINT_PTR adviseContext_;
         ICredentialProviderUserArray* users_;
         std::vector<Credential*> credentials_;
-        SRWLOCK registrationLock_ = SRWLOCK_INIT;
-        IStream* registrationEventsStream_;
-        UINT_PTR registrationContext_;
-        ULONG_PTR registrationGeneration_;
-        ULONG_PTR adviseGeneration_;
         bool credentialsReady_;
-        bool registrationLookupStarted_;
-        bool registrationLookupReady_;
-        bool hasRegisteredUser_;
-        std::wstring registeredUser_;
     };
 }

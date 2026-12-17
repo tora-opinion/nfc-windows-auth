@@ -1,5 +1,6 @@
 #include "Credential.h"
 
+#include "AccountBinding.h"
 #include "Diag.h"
 #include "KerbPack.h"
 #include "Module.h"
@@ -62,102 +63,6 @@ namespace NfcAuth
             domain->clear();
             *user = identity;
             return true;
-        }
-
-        std::wstring AccountLeaf(const std::wstring& accountName)
-        {
-            const size_t slash = accountName.find_last_of(L'\\');
-            return slash == std::wstring::npos ? accountName : accountName.substr(slash + 1);
-        }
-
-        bool IsLocalAccountDomain(const std::wstring& domain) noexcept
-        {
-            if (domain.empty()) return false;
-            if (CompareStringOrdinal(domain.c_str(), -1, L".", -1, TRUE) == CSTR_EQUAL ||
-                CompareStringOrdinal(domain.c_str(), -1, L"MicrosoftAccount", -1, TRUE) == CSTR_EQUAL)
-                return true;
-
-            wchar_t machineName[MAX_COMPUTERNAME_LENGTH + 1] = {};
-            DWORD machineNameChars = ARRAYSIZE(machineName);
-            return GetComputerNameW(machineName, &machineNameChars) &&
-                CompareStringOrdinal(domain.c_str(), -1, machineName, -1, TRUE) == CSTR_EQUAL;
-        }
-
-        bool MicrosoftAccountAliasMatches(const std::wstring& email,
-                                          const std::wstring& account)
-        {
-            const size_t at = email.find(L'@');
-            if (at == std::wstring::npos || at == 0) return false;
-            const size_t dot = email.find(L'.');
-            const size_t aliasLength = (dot != std::wstring::npos && dot < at) ? dot : at;
-            return aliasLength != 0 && aliasLength < email.size() &&
-                CompareStringOrdinal(email.data(), static_cast<int>(aliasLength),
-                                     account.c_str(), -1, TRUE) == CSTR_EQUAL;
-        }
-
-        bool IdentityNamesAccount(const std::wstring& identity,
-                                  const std::wstring& accountName)
-        {
-            if (identity.empty() || accountName.empty()) return false;
-            std::wstring domain;
-            std::wstring user;
-            if (!SplitIdentity(identity, &domain, &user)) return false;
-            std::wstring accountDomain;
-            std::wstring account;
-            if (!SplitIdentity(accountName, &accountDomain, &account))
-                account = AccountLeaf(accountName);
-            const bool sameAccountName =
-                CompareStringOrdinal(user.c_str(), -1, account.c_str(), -1, TRUE) == CSTR_EQUAL;
-            if (sameAccountName)
-            {
-                if (!domain.empty() && !accountDomain.empty() &&
-                    CompareStringOrdinal(domain.c_str(), -1,
-                                         accountDomain.c_str(), -1, TRUE) == CSTR_EQUAL)
-                    return true;
-                // A name without a domain is safe only when it names an
-                // account owned by this machine, never a same-named domain user.
-                if (domain.empty() && IsLocalAccountDomain(accountDomain)) return true;
-            }
-
-            // Windows exposes a Microsoft account as its email address while
-            // the local SAM name can be shorter (for example, suger for
-            // suger.sabu@outlook.jp). Accept that alias only for the already
-            // SID-bound local account represented by this credential.
-            const bool identityIsMicrosoftAccount =
-                CompareStringOrdinal(domain.c_str(), -1, L"MicrosoftAccount", -1, TRUE) == CSTR_EQUAL;
-            const bool accountIsMicrosoftAccount =
-                CompareStringOrdinal(accountDomain.c_str(), -1, L"MicrosoftAccount", -1, TRUE) == CSTR_EQUAL;
-            if (identityIsMicrosoftAccount && IsLocalAccountDomain(accountDomain))
-                return MicrosoftAccountAliasMatches(user, account);
-            if (accountIsMicrosoftAccount && domain.empty())
-                return MicrosoftAccountAliasMatches(account, user);
-            return false;
-        }
-
-        bool IdentityMatchesUser(const std::wstring& identity,
-                                 const std::wstring& userIdentity,
-                                 const std::wstring& userAccountName) noexcept
-        {
-            try
-            {
-                if (identity.empty()) return false;
-                const bool sameIdentity =
-                    CompareStringOrdinal(identity.c_str(), -1,
-                                         userIdentity.c_str(), -1, TRUE) == CSTR_EQUAL;
-                // Fully qualified names and UPNs are specific identities.
-                // A matching bare name still needs a local-account check.
-                if (sameIdentity &&
-                    (identity.find(L'\\') != std::wstring::npos ||
-                     identity.find(L'@') != std::wstring::npos))
-                    return true;
-                return IdentityNamesAccount(identity, userAccountName);
-            }
-            catch (...)
-            {
-                // Identity matching is security-sensitive. On allocation
-                // failure, treat the identity as unrelated and reject it.
-                return false;
-            }
         }
 
         HRESULT LookupNegotiatePackage(ULONG* packageId) noexcept
@@ -522,7 +427,6 @@ namespace NfcAuth
         }
 
         std::wstring identity;
-        std::wstring accountName;
         std::wstring resolvedSid;
         PSID binarySid = nullptr;
         try
@@ -544,7 +448,10 @@ namespace NfcAuth
                 CoTaskMemFree(qualifiedName);
                 return E_FAIL;
             }
-            accountName = identity;
+            wchar_t machine[MAX_COMPUTERNAME_LENGTH + 1] = {};
+            DWORD size = ARRAYSIZE(machine);
+            if (GetComputerNameW(machine, &size)) localMachine_.assign(machine, size);
+            else localMachine_.clear();
             resolvedSid = providedSid;
 
             LocalFree(binarySid);
@@ -554,7 +461,6 @@ namespace NfcAuth
             CoTaskMemFree(qualifiedName);
             qualifiedName = nullptr;
             userIdentity_ = std::move(identity);
-            userAccountName_ = std::move(accountName);
             userSid_ = std::move(resolvedSid);
             return S_OK;
         }
@@ -564,18 +470,6 @@ namespace NfcAuth
             if (providedSid) CoTaskMemFree(providedSid);
             if (qualifiedName) CoTaskMemFree(qualifiedName);
             return E_OUTOFMEMORY;
-        }
-    }
-
-    bool Credential::MatchesUser(const std::wstring& identity) const noexcept
-    {
-        try
-        {
-            return IdentityMatchesUser(identity, userIdentity_, userAccountName_);
-        }
-        catch (...)
-        {
-            return false;
         }
     }
 
@@ -794,21 +688,9 @@ namespace NfcAuth
                                         const std::wstring& storedUser,
                                         const std::wstring& storedPassword) noexcept
     {
-        const bool tapMatchesTile = IdentityMatchesUser(
-            tapUser, userIdentity_, userAccountName_);
-        const bool storedMatchesTile = IdentityMatchesUser(
-            storedUser, userIdentity_, userAccountName_);
-        const bool tapMatchesStored = IdentityMatchesUser(
-            tapUser, storedUser, userAccountName_);
-        DiagLog(L"ArmAutoLogon storedCredentialRejected=%u tapUser_=%s storedUser=%s userIdentity_=%s userAccountName_=%s IdentityMatchesUser_tapUser_userIdentity=%u IdentityMatchesUser_storedUser_userIdentity=%u IdentityMatchesUser_tapUser_storedUser=%u",
-                storedCredentialRejected_ ? 1u : 0u,
-                tapUser_.c_str(), storedUser.c_str(), userIdentity_.c_str(),
-                userAccountName_.c_str(), tapMatchesTile ? 1u : 0u,
-                storedMatchesTile ? 1u : 0u, tapMatchesStored ? 1u : 0u);
-
-        if (storedCredentialRejected_) return false;
-        if (tapUser.empty() || storedUser.empty() || storedPassword.empty()) return false;
-        if (!tapMatchesTile || !storedMatchesTile || !tapMatchesStored)
+        const AccountBinding binding(userIdentity_, localMachine_);
+        if (storedCredentialRejected_ || storedPassword.empty() ||
+            !binding.CanUseStored(tapUser, storedUser))
             return false;
         try
         {
@@ -825,7 +707,8 @@ namespace NfcAuth
 
     bool Credential::IsTapCurrentLocked(ULONGLONG now) const noexcept
     {
-        if (!tapKnown_) return false;
+        if (!tapKnown_ || !AccountBinding(userIdentity_, localMachine_).Matches(tapUser_))
+            return false;
         if (consumed_)
         {
             // The token is spent, so its TTL no longer applies, but the
@@ -907,21 +790,22 @@ namespace NfcAuth
 
     void Credential::ApplyStatusResult(PipeResult result) noexcept
     {
-        if (result.kind == PipeResultKind::Tap && !result.user.empty() &&
-            !IdentityMatchesUser(result.user, userIdentity_, userAccountName_))
+        if (result.kind == PipeResultKind::Tap &&
+            !AccountBinding(userIdentity_, localMachine_).Matches(result.user))
         {
+            // This tile has no usable tap. Revoke any previous state; never
+            // expose a password field that cannot complete the sign-in.
+            if (!lockInitialized_) return;
             bool changed = false;
             std::wstring status;
             try
             {
                 EnterCriticalSection(&lock_);
-                changed = statusText_ != kStatusPasswordRequired || tapKnown_ ||
-                    autoLogonArmed_ || !passwordVisible_ || !password_.empty();
+                changed = statusText_ != kStatusPrompt || passwordVisible_;
                 ClearTapLocked();
                 ClearPasswordLocked();
                 failureStatus_ = false;
-                statusText_ = kStatusPasswordRequired;
-                passwordVisible_ = true;
+                statusText_ = kStatusPrompt;
                 status = statusText_;
                 LeaveCriticalSection(&lock_);
             }
@@ -930,7 +814,7 @@ namespace NfcAuth
                 LeaveCriticalSection(&lock_);
                 return;
             }
-            if (changed) NotifyFields(status, true, true);
+            if (changed) NotifyFields(status, false, true);
             return;
         }
 
@@ -1440,7 +1324,7 @@ namespace NfcAuth
             }
             else
             {
-                identity = userIdentity_.empty() ? userAccountName_ : userIdentity_;
+                identity = userIdentity_;
                 selectedNonce = tapNonce_;
             }
             LeaveCriticalSection(&lock_);

@@ -96,8 +96,9 @@ else {
     $kerbObj = Join-Path $objRoot 'kerb-test'
     $pipeObj = Join-Path $objRoot 'pipe-test'
     $flowObj = Join-Path $objRoot 'flow-test'
+    $bindingObj = Join-Path $objRoot 'binding-test'
     $credObj = Join-Path $objRoot 'cred-test'
-    New-Item -ItemType Directory -Path $dllObj,$kerbObj,$pipeObj,$flowObj,$credObj -Force | Out-Null
+    New-Item -ItemType Directory -Path $dllObj,$kerbObj,$pipeObj,$flowObj,$credObj,$bindingObj -Force | Out-Null
 
     $common = @('/nologo','/std:c++17','/EHsc','/W4','/WX','/guard:cf','/permissive-','/utf-8',
                 '/DUNICODE','/D_UNICODE','/DWIN32_LEAN_AND_MEAN','/DNOMINMAX')
@@ -123,6 +124,11 @@ else {
         "/IMPLIB:$(Join-Path $buildDir 'NfcCredentialProvider.lib')" `
         secur32.lib advapi32.lib ole32.lib shlwapi.lib credui.lib uuid.lib user32.lib gdi32.lib crypt32.lib shell32.lib
     if ($LASTEXITCODE -ne 0) { throw "Release x64 DLL build failed with exit code $LASTEXITCODE." }
+
+    $bindingTest = Join-Path $buildDir 'test_account_binding.exe'
+    & cl.exe @common "/Fo$bindingObj\" "/Fe$bindingTest" (Join-Path $PSScriptRoot 'tests\test_account_binding.cpp') shlwapi.lib ole32.lib uuid.lib
+    if ($LASTEXITCODE -ne 0) { throw "Account binding test build failed with exit code $LASTEXITCODE." }
+    Invoke-TestBinary -Path $bindingTest -FailureMessage 'Account binding and tile enumeration tests failed.'
 
     $kerbTest = Join-Path $buildDir 'test_kerb_pack.exe'
     & cl.exe @common "/Fo$kerbObj\" "/Fe$kerbTest" `
@@ -180,6 +186,6 @@ if ($hardeningText -notmatch '(?im)^\s+CF instrumented\s*$' -or
 }
 
 Write-Host 'Credential Provider Release x64 build succeeded.'
-Write-Host 'KerbPack, PipeClient parser/harness, SubmitFlow, and StoredCredential tests passed.'
+Write-Host 'Account binding, tile enumeration, KerbPack, PipeClient parser/harness, SubmitFlow, and StoredCredential tests passed.'
 Write-Host 'All four required DLL exports were found.'
 Write-Host 'Control Flow Guard and required DLL hardening flags were found.'

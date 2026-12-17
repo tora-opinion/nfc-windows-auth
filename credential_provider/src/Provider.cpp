@@ -2,69 +2,16 @@
 
 #include "Credential.h"
 #include "Diag.h"
-#include "KerbPack.h"
 #include "Module.h"
-#include "PipeClient.h"
-#include "StoredCredential.h"
 #include "Strings.h"
 
-#include <propkey.h>
 #include <shlwapi.h>
 #include <new>
-#include <utility>
 
 namespace NfcAuth
 {
     namespace
     {
-        class SecurePassword final
-        {
-        public:
-            std::wstring value;
-            ~SecurePassword() { SecureZeroPassword(value); }
-        };
-
-        void LogEnumeratedUser(DWORD index, PWSTR sid, HRESULT sidResult,
-                               PWSTR name, HRESULT nameResult,
-                               bool credentialCreated) noexcept
-        {
-            DiagLog(L"Provider user_index=%lu sid=%s sid_result=0x%08X name=%s name_result=0x%08X credential_created=%u",
-                    index, sid ? sid : L"<unavailable>",
-                    static_cast<unsigned int>(sidResult),
-                    name ? name : L"<unavailable>",
-                    static_cast<unsigned int>(nameResult),
-                    credentialCreated ? 1u : 0u);
-        }
-
-        bool GetRegisteredUser(std::wstring* identity) noexcept
-        {
-            if (!identity) return false;
-            identity->clear();
-            try
-            {
-                const PipeResult status = DefaultAuthService().QueryStatus();
-                if (status.kind == PipeResultKind::Tap && !status.user.empty())
-                {
-                    *identity = status.user;
-                    return true;
-                }
-
-                std::wstring storedUser;
-                SecurePassword storedPassword;
-                if (LoadStoredCredential(&storedUser, &storedPassword.value) &&
-                    !storedUser.empty())
-                {
-                    *identity = std::move(storedUser);
-                    return true;
-                }
-            }
-            catch (...)
-            {
-                identity->clear();
-            }
-            return false;
-        }
-
         // credentialprovider.h only declares these EXTERN_C, so define them here.
         // A tile image tagged with the logo GUID and a large text tagged with the
         // label GUID are what LogonUI shows in the "sign-in options" row.
@@ -87,11 +34,7 @@ namespace NfcAuth
 
     Provider::Provider() noexcept
         : refCount_(1), scenario_(CPUS_INVALID), events_(nullptr), adviseContext_(0),
-          users_(nullptr), registrationEventsStream_(nullptr), registrationContext_(0),
-          registrationGeneration_(0), adviseGeneration_(0),
-          credentialsReady_(false), registrationLookupStarted_(false),
-          registrationLookupReady_(false),
-          hasRegisteredUser_(false)
+          users_(nullptr), credentialsReady_(false)
     {
         ModuleObjectCreated();
     }
@@ -162,10 +105,6 @@ namespace NfcAuth
         if (events_) events_->Release();
         events_ = events;
         adviseContext_ = adviseContext;
-        AcquireSRWLockExclusive(&registrationLock_);
-        ++adviseGeneration_;
-        ReleaseSRWLockExclusive(&registrationLock_);
-        StartRegisteredUserLookup();
         return S_OK;
     }
 
@@ -177,9 +116,6 @@ namespace NfcAuth
             events_ = nullptr;
         }
         adviseContext_ = 0;
-        AcquireSRWLockExclusive(&registrationLock_);
-        ++adviseGeneration_;
-        ReleaseSRWLockExclusive(&registrationLock_);
         return S_OK;
     }
 
@@ -231,121 +167,6 @@ namespace NfcAuth
         return S_OK;
     }
 
-    HRESULT Provider::StartRegisteredUserLookup() noexcept
-    {
-        if (!users_ || !events_) return S_OK;
-
-        ICredentialProviderEvents* events = nullptr;
-        ULONG_PTR generation = 0;
-        AcquireSRWLockExclusive(&registrationLock_);
-        if (registrationLookupReady_ || registrationLookupStarted_)
-        {
-            ReleaseSRWLockExclusive(&registrationLock_);
-            return S_OK;
-        }
-        registrationLookupStarted_ = true;
-        generation = adviseGeneration_;
-        events = events_;
-        events->AddRef();
-        ReleaseSRWLockExclusive(&registrationLock_);
-
-        IStream* marshaledEvents = nullptr;
-        const HRESULT marshalResult = CoMarshalInterThreadInterfaceInStream(
-            IID_ICredentialProviderEvents, events, &marshaledEvents);
-        events->Release();
-        if (FAILED(marshalResult))
-        {
-            AcquireSRWLockExclusive(&registrationLock_);
-            registrationLookupStarted_ = false;
-            ReleaseSRWLockExclusive(&registrationLock_);
-            return marshalResult;
-        }
-
-        AcquireSRWLockExclusive(&registrationLock_);
-        registrationEventsStream_ = marshaledEvents;
-        registrationContext_ = adviseContext_;
-        registrationGeneration_ = generation;
-        AddRef();
-        ModuleWorkerStarted();
-        ReleaseSRWLockExclusive(&registrationLock_);
-
-        HANDLE worker = CreateThread(nullptr, 0, RegisteredUserLookupEntry, this, 0, nullptr);
-        if (!worker)
-        {
-            const DWORD error = GetLastError();
-            AcquireSRWLockExclusive(&registrationLock_);
-            IStream* unusedStream = registrationEventsStream_;
-            registrationEventsStream_ = nullptr;
-            registrationLookupStarted_ = false;
-            ReleaseSRWLockExclusive(&registrationLock_);
-            if (unusedStream) unusedStream->Release();
-            ModuleWorkerStopped();
-            Release();
-            return HRESULT_FROM_WIN32(error);
-        }
-        CloseHandle(worker);
-        return S_OK;
-    }
-
-    DWORD WINAPI Provider::RegisteredUserLookupEntry(void* context) noexcept
-    {
-        auto* self = static_cast<Provider*>(context);
-        if (!self) return 0;
-
-        const HRESULT comResult = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-        IStream* marshaledEvents = nullptr;
-        UINT_PTR adviseContext = 0;
-        ULONG_PTR generation = 0;
-        AcquireSRWLockExclusive(&self->registrationLock_);
-        marshaledEvents = self->registrationEventsStream_;
-        self->registrationEventsStream_ = nullptr;
-        adviseContext = self->registrationContext_;
-        generation = self->registrationGeneration_;
-        ReleaseSRWLockExclusive(&self->registrationLock_);
-
-        ICredentialProviderEvents* workerEvents = nullptr;
-        if (marshaledEvents)
-        {
-            if (SUCCEEDED(comResult))
-            {
-                const HRESULT unmarshalResult = CoGetInterfaceAndReleaseStream(
-                    marshaledEvents, IID_ICredentialProviderEvents,
-                    reinterpret_cast<void**>(&workerEvents));
-                if (FAILED(unmarshalResult) && workerEvents)
-                {
-                    workerEvents->Release();
-                    workerEvents = nullptr;
-                }
-            }
-            else
-            {
-                marshaledEvents->Release();
-            }
-        }
-
-        std::wstring registeredUser;
-        const bool hasRegisteredUser = GetRegisteredUser(&registeredUser);
-        AcquireSRWLockExclusive(&self->registrationLock_);
-        self->registeredUser_.swap(registeredUser);
-        self->hasRegisteredUser_ = hasRegisteredUser;
-        self->registrationLookupReady_ = true;
-        self->registrationLookupStarted_ = false;
-        const bool shouldNotify = generation == self->adviseGeneration_;
-        ReleaseSRWLockExclusive(&self->registrationLock_);
-
-        if (workerEvents && shouldNotify)
-        {
-            DiagLog(L"Provider CredentialsChanged invoking=1 source=RegisteredUserLookup");
-            workerEvents->CredentialsChanged(adviseContext);
-        }
-        if (workerEvents) workerEvents->Release();
-        if (SUCCEEDED(comResult)) CoUninitialize();
-
-        self->Release();
-        ModuleWorkerStopped();
-        return 0;
-    }
-
     HRESULT Provider::GetCredentialCount(DWORD* count, DWORD* defaultIndex, BOOL* autoLogon)
     {
         DiagLog(L"Provider GetCredentialCount entry count_ptr=%u defaultIndex_ptr=%u autoLogon_ptr=%u",
@@ -392,28 +213,9 @@ namespace NfcAuth
     {
         if (credentialsReady_ || !users_) return S_OK;
 
-        bool registrationReady = false;
-        bool hasRegisteredUser = false;
-        std::wstring registeredUser;
-        AcquireSRWLockShared(&registrationLock_);
-        registrationReady = registrationLookupReady_;
-        hasRegisteredUser = hasRegisteredUser_;
-        try
-        {
-            if (hasRegisteredUser) registeredUser = registeredUser_;
-        }
-        catch (...)
-        {
-            ReleaseSRWLockShared(&registrationLock_);
-            return E_OUTOFMEMORY;
-        }
-        ReleaseSRWLockShared(&registrationLock_);
-        if (!registrationReady)
-        {
-            const HRESULT lookupResult = StartRegisteredUserLookup();
-            return FAILED(lookupResult) ? lookupResult : S_OK;
-        }
-
+        // A saved password is optional, not a user allow-list. Enumerate
+        // every valid Windows tile immediately, including before the first
+        // tap; only the matching tile may accept the tap or submit.
         DWORD userCount = 0;
         HRESULT hr = users_->GetCount(&userCount);
         if (FAILED(hr))
@@ -442,33 +244,13 @@ namespace NfcAuth
             {
                 DiagLog(L"Provider user_index=%lu sid=<unavailable> name=<unavailable> credential_created=0 get_at_result=0x%08X",
                         index, static_cast<unsigned int>(FAILED(hr) ? hr : E_FAIL));
-                for (Credential* credential : created)
-                {
-                    credential->SetOwner(nullptr);
-                    credential->Release();
-                }
-                return FAILED(hr) ? hr : E_FAIL;
+                if (user) user->Release();
+                continue;
             }
-
-            PWSTR sid = nullptr;
-            PWSTR name = nullptr;
-            const HRESULT sidResult = user->GetSid(&sid);
-            const HRESULT nameResult = user->GetStringValue(
-                PKEY_Identity_QualifiedUserName, &name);
-            const auto logAndFreeUser = [&](bool credentialCreated) noexcept
-            {
-                LogEnumeratedUser(index, sid, sidResult, name, nameResult,
-                                  credentialCreated);
-                if (sid) CoTaskMemFree(sid);
-                if (name) CoTaskMemFree(name);
-                sid = nullptr;
-                name = nullptr;
-            };
 
             Credential* credential = new (std::nothrow) Credential();
             if (!credential)
             {
-                logAndFreeUser(false);
                 user->Release();
                 for (Credential* previous : created)
                 {
@@ -482,42 +264,18 @@ namespace NfcAuth
             credential->SetUsageScenario(scenario_);
             credential->SetUserArray(users_);
             const HRESULT userResult = credential->SetCredentialUser(user);
+            user->Release();
+            DiagLog(L"Provider user_index=%lu set_user_result=0x%08X", index,
+                    static_cast<unsigned int>(userResult));
             if (FAILED(userResult))
             {
-                logAndFreeUser(false);
-                user->Release();
-                credential->SetOwner(nullptr);
-                credential->Release();
-                continue;
-            }
-            if (hasRegisteredUser && !credential->MatchesUser(registeredUser))
-            {
-                logAndFreeUser(false);
-                user->Release();
                 credential->SetOwner(nullptr);
                 credential->Release();
                 continue;
             }
 
-            try
-            {
-                created.push_back(credential);
-                logAndFreeUser(true);
-            }
-            catch (...)
-            {
-                logAndFreeUser(false);
-                user->Release();
-                credential->SetOwner(nullptr);
-                credential->Release();
-                for (Credential* previous : created)
-                {
-                    previous->SetOwner(nullptr);
-                    previous->Release();
-                }
-                return E_OUTOFMEMORY;
-            }
-            user->Release();
+            // Capacity for all users was reserved before enumeration.
+            created.push_back(credential);
         }
 
         credentials_.swap(created);
@@ -545,7 +303,6 @@ namespace NfcAuth
         ICredentialProviderUserArray* previous = users_;
         users_ = users;
         if (previous) previous->Release();
-        StartRegisteredUserLookup();
         return S_OK;
     }
 }
