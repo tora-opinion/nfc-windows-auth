@@ -11,6 +11,72 @@ using namespace NfcAuth;
 
 namespace
 {
+    class HelperService final : public IAuthService
+    {
+    public:
+        HANDLE gate = nullptr;
+        HANDLE destroyed = nullptr;
+        DWORD threadId = 0;
+        unsigned calls = 0;
+        PipeResultKind kind = PipeResultKind::Consumed;
+
+        ~HelperService() override
+        {
+            if (destroyed) SetEvent(destroyed);
+        }
+
+        PipeResult QueryStatus() noexcept override { return {}; }
+
+        PipeResult Consume(std::string_view nonce) noexcept override
+        {
+            threadId = GetCurrentThreadId();
+            ++calls;
+            if (gate) assert(WaitForSingleObject(gate, 5000) == WAIT_OBJECT_0);
+            assert(nonce == "ABCDEF0123456789abcdef0123456789");
+            PipeResult result;
+            result.kind = kind;
+            return result;
+        }
+    };
+
+    void TestSyncConsumeHelper()
+    {
+        const auto service = std::make_shared<HelperService>();
+        for (const auto kind : { PipeResultKind::Consumed, PipeResultKind::NoTap,
+                                 PipeResultKind::ServiceUnavailable })
+        {
+            service->kind = kind;
+            const auto attempt = ConsumeOnHelperThread(service, "ABCDEF0123456789abcdef0123456789");
+            assert(attempt.result.kind == kind);
+            assert(attempt.pending.expired());
+            assert(service->threadId != 0 && service->threadId != GetCurrentThreadId());
+        }
+        assert(service->calls == 3);
+    }
+
+    void TestTimedOutConsumeOwnsItsInputs()
+    {
+        HANDLE gate = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        HANDLE destroyed = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        assert(gate && destroyed);
+        auto service = std::make_shared<HelperService>();
+        service->gate = gate;
+        service->destroyed = destroyed;
+        std::string nonce = "ABCDEF0123456789abcdef0123456789";
+        const auto attempt = ConsumeOnHelperThread(service, nonce, 10);
+        assert(attempt.result.kind == PipeResultKind::ServiceUnavailable);
+        nonce.assign(nonce.size(), '0');
+        service.reset();
+        assert(!attempt.pending.expired());
+        assert(WaitForSingleObject(destroyed, 0) == WAIT_TIMEOUT);
+        SetEvent(gate);
+        assert(WaitForSingleObject(destroyed, 5000) == WAIT_OBJECT_0);
+        assert(attempt.pending.expired());
+        assert(attempt.result.kind == PipeResultKind::ServiceUnavailable);
+        CloseHandle(destroyed);
+        CloseHandle(gate);
+    }
+
     void TestStatusResponses()
     {
         PipeResult result = ParseStatusResponse("{\"v\":1,\"ok\":true,\"tap\":false}");
@@ -324,6 +390,8 @@ namespace
 
 int main()
 {
+    TestSyncConsumeHelper();
+    TestTimedOutConsumeOwnsItsInputs();
     TestStatusResponses();
     TestConsumeResponses();
     TestMalformedAndHostileResponses();

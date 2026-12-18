@@ -5,6 +5,23 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
+function Invoke-TestBinary {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][string]$FailureMessage
+    )
+
+    $previousDiagOff = [Environment]::GetEnvironmentVariable('NFCAUTH_DIAG_OFF', 'Process')
+    [Environment]::SetEnvironmentVariable('NFCAUTH_DIAG_OFF', '1', 'Process')
+    try {
+        & $Path
+        if ($LASTEXITCODE -ne 0) { throw $FailureMessage }
+    }
+    finally {
+        [Environment]::SetEnvironmentVariable('NFCAUTH_DIAG_OFF', $previousDiagOff, 'Process')
+    }
+}
+
 $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
 if (-not (Test-Path -LiteralPath $vswhere)) {
     throw "vswhere.exe was not found: $vswhere"
@@ -60,8 +77,15 @@ if ($cmake) {
 
     $ctest = Join-Path (Split-Path -Parent $cmake) 'ctest.exe'
     if (-not (Test-Path -LiteralPath $ctest)) { throw "ctest.exe was not found next to CMake: $ctest" }
-    & $ctest --test-dir $buildDir -C Release --output-on-failure
-    if ($LASTEXITCODE -ne 0) { throw "CTest failed with exit code $LASTEXITCODE." }
+    $previousDiagOff = [Environment]::GetEnvironmentVariable('NFCAUTH_DIAG_OFF', 'Process')
+    [Environment]::SetEnvironmentVariable('NFCAUTH_DIAG_OFF', '1', 'Process')
+    try {
+        & $ctest --test-dir $buildDir -C Release --output-on-failure
+        if ($LASTEXITCODE -ne 0) { throw "CTest failed with exit code $LASTEXITCODE." }
+    }
+    finally {
+        [Environment]::SetEnvironmentVariable('NFCAUTH_DIAG_OFF', $previousDiagOff, 'Process')
+    }
 }
 else {
     # VS C++ workloads do not always include CMake. Use the same Release x64
@@ -72,8 +96,9 @@ else {
     $kerbObj = Join-Path $objRoot 'kerb-test'
     $pipeObj = Join-Path $objRoot 'pipe-test'
     $flowObj = Join-Path $objRoot 'flow-test'
+    $bindingObj = Join-Path $objRoot 'binding-test'
     $credObj = Join-Path $objRoot 'cred-test'
-    New-Item -ItemType Directory -Path $dllObj,$kerbObj,$pipeObj,$flowObj,$credObj -Force | Out-Null
+    New-Item -ItemType Directory -Path $dllObj,$kerbObj,$pipeObj,$flowObj,$credObj,$bindingObj -Force | Out-Null
 
     $common = @('/nologo','/std:c++17','/EHsc','/W4','/WX','/guard:cf','/permissive-','/utf-8',
                 '/DUNICODE','/D_UNICODE','/DWIN32_LEAN_AND_MEAN','/DNOMINMAX')
@@ -100,21 +125,24 @@ else {
         secur32.lib advapi32.lib ole32.lib shlwapi.lib credui.lib uuid.lib user32.lib gdi32.lib crypt32.lib shell32.lib
     if ($LASTEXITCODE -ne 0) { throw "Release x64 DLL build failed with exit code $LASTEXITCODE." }
 
+    $bindingTest = Join-Path $buildDir 'test_account_binding.exe'
+    & cl.exe @common "/Fo$bindingObj\" "/Fe$bindingTest" (Join-Path $PSScriptRoot 'tests\test_account_binding.cpp') shlwapi.lib ole32.lib uuid.lib
+    if ($LASTEXITCODE -ne 0) { throw "Account binding test build failed with exit code $LASTEXITCODE." }
+    Invoke-TestBinary -Path $bindingTest -FailureMessage 'Account binding and tile enumeration tests failed.'
+
     $kerbTest = Join-Path $buildDir 'test_kerb_pack.exe'
     & cl.exe @common "/Fo$kerbObj\" "/Fe$kerbTest" `
         (Join-Path $PSScriptRoot 'tests\test_kerb_pack.cpp') `
         (Join-Path $PSScriptRoot 'src\KerbPack.cpp') ole32.lib
     if ($LASTEXITCODE -ne 0) { throw "KerbPack test build failed with exit code $LASTEXITCODE." }
-    & $kerbTest
-    if ($LASTEXITCODE -ne 0) { throw "KerbPack tests failed with exit code $LASTEXITCODE." }
+    Invoke-TestBinary -Path $kerbTest -FailureMessage 'KerbPack tests failed.'
 
     $pipeTest = Join-Path $buildDir 'test_pipe_client_parse.exe'
     & cl.exe @common "/Fo$pipeObj\" "/Fe$pipeTest" `
         (Join-Path $PSScriptRoot 'tests\test_pipe_client_parse.cpp') `
         (Join-Path $PSScriptRoot 'src\PipeClient.cpp') /DNFC_AUTH_TESTING advapi32.lib
     if ($LASTEXITCODE -ne 0) { throw "PipeClient test build failed with exit code $LASTEXITCODE." }
-    & $pipeTest
-    if ($LASTEXITCODE -ne 0) { throw "PipeClient parser tests failed with exit code $LASTEXITCODE." }
+    Invoke-TestBinary -Path $pipeTest -FailureMessage 'PipeClient parser tests failed.'
 
     $flowTest = Join-Path $buildDir 'test_submit_flow.exe'
     & cl.exe @common "/Fo$flowObj\" "/Fe$flowTest" `
@@ -122,8 +150,7 @@ else {
         (Join-Path $PSScriptRoot 'src\SubmitFlow.cpp') `
         (Join-Path $PSScriptRoot 'src\KerbPack.cpp') ole32.lib
     if ($LASTEXITCODE -ne 0) { throw "SubmitFlow test build failed with exit code $LASTEXITCODE." }
-    & $flowTest
-    if ($LASTEXITCODE -ne 0) { throw "SubmitFlow tests failed with exit code $LASTEXITCODE." }
+    Invoke-TestBinary -Path $flowTest -FailureMessage 'SubmitFlow tests failed.'
 
     $credTest = Join-Path $buildDir 'test_stored_credential.exe'
     & cl.exe @common "/Fo$credObj\" "/Fe$credTest" `
@@ -131,8 +158,7 @@ else {
         (Join-Path $PSScriptRoot 'src\StoredCredential.cpp') `
         (Join-Path $PSScriptRoot 'src\KerbPack.cpp') crypt32.lib shell32.lib ole32.lib
     if ($LASTEXITCODE -ne 0) { throw "StoredCredential test build failed with exit code $LASTEXITCODE." }
-    & $credTest
-    if ($LASTEXITCODE -ne 0) { throw "StoredCredential tests failed with exit code $LASTEXITCODE." }
+    Invoke-TestBinary -Path $credTest -FailureMessage 'StoredCredential tests failed.'
 }
 
 $dll = Join-Path $buildDir 'NfcCredentialProvider.dll'
@@ -160,6 +186,6 @@ if ($hardeningText -notmatch '(?im)^\s+CF instrumented\s*$' -or
 }
 
 Write-Host 'Credential Provider Release x64 build succeeded.'
-Write-Host 'KerbPack, PipeClient parser/harness, SubmitFlow, and StoredCredential tests passed.'
+Write-Host 'Account binding, tile enumeration, KerbPack, PipeClient parser/harness, SubmitFlow, and StoredCredential tests passed.'
 Write-Host 'All four required DLL exports were found.'
 Write-Host 'Control Flow Guard and required DLL hardening flags were found.'

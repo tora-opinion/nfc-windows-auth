@@ -39,6 +39,21 @@ def _install(monkeypatch, control):
     monkeypatch.setattr(nfc_cards, '_service_state', lambda: control.state)
 
 
+@pytest.mark.parametrize(
+    'arguments',
+    [[], ['--windows-user', '  ']],
+)
+def test_register_requires_a_nonempty_windows_account(arguments):
+    with pytest.raises(SystemExit) as error:
+        nfc_cards.main(['register', '--name', 'iPhone', *arguments])
+
+    assert error.value.code == 2
+
+
+def test_register_trims_the_windows_account_name():
+    assert nfc_cards._registered_windows_user(' DOMAIN\\alice ') == 'DOMAIN\\alice'
+
+
 def test_reader_released_stops_and_restarts_a_running_service(monkeypatch):
     control = _FakeServiceControl(RUNNING)
     _install(monkeypatch, control)

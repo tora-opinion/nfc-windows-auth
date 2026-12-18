@@ -25,6 +25,7 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 STOP_JOIN_INTERVAL_SEC = 1
 STOP_JOIN_TIMEOUT_SEC = 35
 STOP_WAIT_HINT_MS = 10000
+MAX_RECONNECT_DELAY_SEC = 30
 
 
 class NfcAuthService(win32serviceutil.ServiceFramework):
@@ -127,15 +128,25 @@ class NfcAuthService(win32serviceutil.ServiceFramework):
         reconnect_delay = None
 
         def reconnect(error):
-            nonlocal session_active, reconnect_delay
+            nonlocal session_active, reconnect_delay, presence_gate
             self.logger.error('Reader error: %s', error)
-            session_active = False
-            if not self.stop_event.is_set():
+            if session_active:
                 try:
-                    self.reader.close()
-                except Exception as close_error:
-                    self.logger.warning('Failed to close RC-S300: %s', close_error)
-            reconnect_delay = next_backoff_delay(reconnect_delay)
+                    self.reader.end_session()
+                except Exception as end_error:
+                    self.logger.warning(
+                        'Failed to end reader session before reconnect: %s',
+                        end_error,
+                    )
+            session_active = False
+            presence_gate = PresenceGate()
+            try:
+                self.reader.close()
+            except Exception as close_error:
+                self.logger.warning('Failed to close RC-S300: %s', close_error)
+            reconnect_delay = next_backoff_delay(
+                reconnect_delay, maximum=MAX_RECONNECT_DELAY_SEC
+            )
             self.logger.warning(
                 'Reconnecting to RC-S300 in %.1f seconds', reconnect_delay
             )
@@ -196,7 +207,7 @@ class NfcAuthService(win32serviceutil.ServiceFramework):
                     reconnect(error)
         finally:
             try:
-                if session_active and not self.stop_event.is_set():
+                if session_active:
                     try:
                         self.reader.end_session()
                     except Exception as error:

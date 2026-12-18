@@ -1,6 +1,7 @@
 #include "Provider.h"
 
 #include "Credential.h"
+#include "Diag.h"
 #include "Module.h"
 #include "Strings.h"
 
@@ -33,23 +34,29 @@ namespace NfcAuth
 
     Provider::Provider() noexcept
         : refCount_(1), scenario_(CPUS_INVALID), events_(nullptr), adviseContext_(0),
-          users_(nullptr), credential_(nullptr)
+          users_(nullptr), credentialsReady_(false)
     {
         ModuleObjectCreated();
     }
 
     Provider::~Provider() noexcept
     {
-        if (credential_)
-        {
-            // Drop the back-pointer before the final release so a worker that is
-            // still winding down cannot call into a destroyed provider.
-            credential_->SetOwner(nullptr);
-            credential_->Release();
-        }
+        ClearCredentials();
         if (users_) users_->Release();
         if (events_) events_->Release();
         ModuleObjectDestroyed();
+    }
+
+    void Provider::ClearCredentials() noexcept
+    {
+        for (Credential* credential : credentials_)
+        {
+            // A worker may still be winding down after LogonUI releases the
+            // credential, so detach it before dropping the provider's reference.
+            credential->SetOwner(nullptr);
+            credential->Release();
+        }
+        credentials_.clear();
     }
 
     HRESULT Provider::QueryInterface(REFIID riid, void** object)
@@ -82,7 +89,7 @@ namespace NfcAuth
     {
         if (scenario != CPUS_LOGON && scenario != CPUS_UNLOCK_WORKSTATION) return E_NOTIMPL;
         scenario_ = scenario;
-        if (credential_) credential_->SetUsageScenario(scenario);
+        for (Credential* credential : credentials_) credential->SetUsageScenario(scenario);
         return S_OK;
     }
 
@@ -162,30 +169,117 @@ namespace NfcAuth
 
     HRESULT Provider::GetCredentialCount(DWORD* count, DWORD* defaultIndex, BOOL* autoLogon)
     {
-        if (!count || !defaultIndex || !autoLogon) return E_POINTER;
-        *count = 1;
-        *defaultIndex = CREDENTIAL_PROVIDER_NO_DEFAULT;
-        *autoLogon = FALSE;
+        DiagLog(L"Provider GetCredentialCount entry count_ptr=%u defaultIndex_ptr=%u autoLogon_ptr=%u",
+                count ? 1u : 0u, defaultIndex ? 1u : 0u, autoLogon ? 1u : 0u);
+        if (count) *count = 0;
+        if (defaultIndex) *defaultIndex = CREDENTIAL_PROVIDER_NO_DEFAULT;
+        if (autoLogon) *autoLogon = FALSE;
+        const auto finish = [&](HRESULT result) noexcept
+        {
+            DiagLog(L"Provider GetCredentialCount result=0x%08X count=%lu defaultIndex=%lu autoLogon=%u",
+                    static_cast<unsigned int>(result), count ? *count : 0,
+                    defaultIndex ? *defaultIndex : CREDENTIAL_PROVIDER_NO_DEFAULT,
+                    autoLogon && *autoLogon ? 1u : 0u);
+            return result;
+        };
+        if (!count || !defaultIndex || !autoLogon) return finish(E_POINTER);
+
+        const HRESULT hr = EnsureCredentials();
+        if (FAILED(hr)) return finish(hr);
+        if (credentials_.size() > MAXDWORD)
+            return finish(HRESULT_FROM_WIN32(ERROR_ARITHMETIC_OVERFLOW));
+        *count = static_cast<DWORD>(credentials_.size());
 
         // A tap only submits by itself once a stored credential has been matched
         // to it. Without one the tile stays interactive and asks for a password.
-        if (credential_ && credential_->WantsAutoLogon())
+        for (size_t index = 0; index < credentials_.size(); ++index)
         {
-            *defaultIndex = 0;
-            *autoLogon = TRUE;
+            const bool wantsAutoLogon = credentials_[index]->WantsAutoLogon();
+            DiagLog(L"Provider GetCredentialCount credential_index=%zu wantsAutoLogon=%u",
+                    static_cast<size_t>(index), wantsAutoLogon ? 1u : 0u);
+            if (wantsAutoLogon)
+            {
+                if (!*autoLogon)
+                {
+                    *defaultIndex = static_cast<DWORD>(index);
+                    *autoLogon = TRUE;
+                }
+            }
         }
-        return S_OK;
+        return finish(S_OK);
     }
 
-    HRESULT Provider::EnsureCredential() noexcept
+    HRESULT Provider::EnsureCredentials() noexcept
     {
-        if (credential_) return S_OK;
-        Credential* credential = new (std::nothrow) Credential();
-        if (!credential) return E_OUTOFMEMORY;
-        credential->SetOwner(this);
-        credential->SetUsageScenario(scenario_);
-        credential->SetUserArray(users_);
-        credential_ = credential;
+        if (credentialsReady_ || !users_) return S_OK;
+
+        // A saved password is optional, not a user allow-list. Enumerate
+        // every valid Windows tile immediately, including before the first
+        // tap; only the matching tile may accept the tap or submit.
+        DWORD userCount = 0;
+        HRESULT hr = users_->GetCount(&userCount);
+        if (FAILED(hr))
+        {
+            DiagLog(L"Provider enumerated_users_count=unavailable get_count_result=0x%08X",
+                    static_cast<unsigned int>(hr));
+            return hr;
+        }
+        DiagLog(L"Provider enumerated_users_count=%lu", userCount);
+
+        std::vector<Credential*> created;
+        try
+        {
+            created.reserve(userCount);
+        }
+        catch (...)
+        {
+            return E_OUTOFMEMORY;
+        }
+
+        for (DWORD index = 0; index < userCount; ++index)
+        {
+            ICredentialProviderUser* user = nullptr;
+            hr = users_->GetAt(index, &user);
+            if (FAILED(hr) || !user)
+            {
+                DiagLog(L"Provider user_index=%lu sid=<unavailable> name=<unavailable> credential_created=0 get_at_result=0x%08X",
+                        index, static_cast<unsigned int>(FAILED(hr) ? hr : E_FAIL));
+                if (user) user->Release();
+                continue;
+            }
+
+            Credential* credential = new (std::nothrow) Credential();
+            if (!credential)
+            {
+                user->Release();
+                for (Credential* previous : created)
+                {
+                    previous->SetOwner(nullptr);
+                    previous->Release();
+                }
+                return E_OUTOFMEMORY;
+            }
+
+            credential->SetOwner(this);
+            credential->SetUsageScenario(scenario_);
+            credential->SetUserArray(users_);
+            const HRESULT userResult = credential->SetCredentialUser(user);
+            user->Release();
+            DiagLog(L"Provider user_index=%lu set_user_result=0x%08X", index,
+                    static_cast<unsigned int>(userResult));
+            if (FAILED(userResult))
+            {
+                credential->SetOwner(nullptr);
+                credential->Release();
+                continue;
+            }
+
+            // Capacity for all users was reserved before enumeration.
+            created.push_back(credential);
+        }
+
+        credentials_.swap(created);
+        credentialsReady_ = true;
         return S_OK;
     }
 
@@ -193,20 +287,21 @@ namespace NfcAuth
     {
         if (!credential) return E_POINTER;
         *credential = nullptr;
-        if (index != 0) return E_INVALIDARG;
-        HRESULT hr = EnsureCredential();
+        HRESULT hr = EnsureCredentials();
         if (FAILED(hr)) return hr;
-        return credential_->QueryInterface(IID_ICredentialProviderCredential,
-                                           reinterpret_cast<void**>(credential));
+        if (index >= credentials_.size()) return E_INVALIDARG;
+        return credentials_[index]->QueryInterface(
+            IID_ICredentialProviderCredential, reinterpret_cast<void**>(credential));
     }
 
     HRESULT Provider::SetUserArray(ICredentialProviderUserArray* users)
     {
         if (!users) return E_INVALIDARG;
         users->AddRef();
+        ClearCredentials();
+        credentialsReady_ = false;
         ICredentialProviderUserArray* previous = users_;
         users_ = users;
-        if (credential_) credential_->SetUserArray(users);
         if (previous) previous->Release();
         return S_OK;
     }

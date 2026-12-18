@@ -125,3 +125,51 @@ def test_open_tolerates_rejected_set_configuration():
             mock.patch.object(rcs300.usb.util, 'find_descriptor', return_value=object()), \
             mock.patch.object(RCS300, '_get_backend', return_value=None):
         assert RCS300().open() is True
+
+
+def test_open_disposes_stale_device_before_finding_reader():
+    stale_dev = mock.MagicMock()
+    new_dev = mock.MagicMock()
+    new_dev.get_active_configuration.return_value = {
+        (1, 0): mock.MagicMock()
+    }
+    calls = []
+    reader = RCS300()
+    reader.dev = stale_dev
+    reader.ep_out = object()
+    reader.ep_in = object()
+
+    def dispose(dev):
+        calls.append(('dispose', dev))
+
+    def find(**_kwargs):
+        calls.append(('find', None))
+        return new_dev
+
+    with mock.patch.object(rcs300.usb.util, 'release_interface'), \
+            mock.patch.object(rcs300.usb.util, 'dispose_resources', side_effect=dispose), \
+            mock.patch.object(rcs300.usb.core, 'find', side_effect=find), \
+            mock.patch.object(rcs300.usb.util, 'claim_interface'), \
+            mock.patch.object(rcs300.usb.util, 'find_descriptor', return_value=object()), \
+            mock.patch.object(RCS300, '_get_backend', return_value=None):
+        assert reader.open() is True
+
+    assert calls[:2] == [('dispose', stale_dev), ('find', None)]
+
+
+def test_close_disposes_released_device():
+    reader = RCS300()
+    dev = mock.MagicMock()
+    reader.dev = dev
+    reader.ep_out = object()
+    reader.ep_in = object()
+
+    with mock.patch.object(rcs300.usb.util, 'release_interface') as release, \
+            mock.patch.object(rcs300.usb.util, 'dispose_resources') as dispose:
+        reader.close()
+
+    release.assert_called_once_with(dev, 1)
+    dispose.assert_called_once_with(dev)
+    assert reader.dev is None
+    assert reader.ep_out is None
+    assert reader.ep_in is None

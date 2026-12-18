@@ -81,8 +81,18 @@ nfc_harden_target(test_stored_credential)
 target_link_libraries(test_stored_credential PRIVATE crypt32 shell32 ole32)
 nfc_release_output(test_stored_credential)
 
+add_executable(test_account_binding tests/test_account_binding.cpp)
+target_compile_definitions(test_account_binding PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+nfc_harden_target(test_account_binding)
+target_link_libraries(test_account_binding PRIVATE shlwapi ole32 uuid)
+add_dependencies(test_account_binding NfcCredentialProvider)
+nfc_release_output(test_account_binding)
+
 enable_testing()
+add_test(NAME account_binding COMMAND $<TARGET_FILE:test_account_binding>)
 add_test(NAME kerb_pack COMMAND $<TARGET_FILE:test_kerb_pack>)
 add_test(NAME pipe_client_parse COMMAND $<TARGET_FILE:test_pipe_client_parse>)
 add_test(NAME submit_flow COMMAND $<TARGET_FILE:test_submit_flow>)
 add_test(NAME stored_credential COMMAND $<TARGET_FILE:test_stored_credential>)
+set_tests_properties(account_binding kerb_pack pipe_client_parse submit_flow stored_credential
+    PROPERTIES ENVIRONMENT "NFCAUTH_DIAG_OFF=1")

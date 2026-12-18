@@ -1,5 +1,7 @@
 #include "Credential.h"
 
+#include "AccountBinding.h"
+#include "Diag.h"
 #include "KerbPack.h"
 #include "Module.h"
 #include "PipeClient.h"
@@ -11,6 +13,7 @@
 
 #include <ntsecapi.h>
 #include <propkey.h>
+#include <sddl.h>
 #include <shlwapi.h>
 #include <algorithm>
 #include <new>
@@ -62,40 +65,6 @@ namespace NfcAuth
             return true;
         }
 
-        enum class UnlockUserResult
-        {
-            Found,
-            Missing,
-            Ambiguous
-        };
-
-        UnlockUserResult GetUnlockUser(ICredentialProviderUserArray* users,
-                                       std::wstring* identity)
-        {
-            if (!users || !identity) return UnlockUserResult::Missing;
-            DWORD count = 0;
-            if (FAILED(users->GetCount(&count)) || count == 0) return UnlockUserResult::Missing;
-            if (count != 1) return UnlockUserResult::Ambiguous;
-
-            ICredentialProviderUser* user = nullptr;
-            if (FAILED(users->GetAt(0, &user)) || !user) return UnlockUserResult::Missing;
-            PWSTR qualifiedName = nullptr;
-            const HRESULT hr = user->GetStringValue(PKEY_Identity_QualifiedUserName, &qualifiedName);
-            user->Release();
-            if (FAILED(hr) || !qualifiedName) return UnlockUserResult::Missing;
-            try
-            {
-                identity->assign(qualifiedName);
-            }
-            catch (...)
-            {
-                CoTaskMemFree(qualifiedName);
-                return UnlockUserResult::Missing;
-            }
-            CoTaskMemFree(qualifiedName);
-            return identity->empty() ? UnlockUserResult::Missing : UnlockUserResult::Found;
-        }
-
         HRESULT LookupNegotiatePackage(ULONG* packageId) noexcept
         {
             if (!packageId) return E_POINTER;
@@ -123,8 +92,8 @@ namespace NfcAuth
         }
     }
 
-    Credential::Credential(IAuthService* authService) noexcept
-        : refCount_(1), authService_(authService ? authService : &DefaultAuthService()),
+    Credential::Credential(std::shared_ptr<IAuthService> authService) noexcept
+        : refCount_(1), authService_(std::move(authService)),
           lockInitialized_(FALSE), scenario_(CPUS_INVALID), users_(nullptr),
           events_(nullptr), eventsStream_(nullptr), workerEvents_(nullptr),
           pendingEvents_(nullptr), pendingEventsStream_(nullptr), owner_(nullptr),
@@ -138,6 +107,11 @@ namespace NfcAuth
           consumeRequested_(false), consumeInFlight_(false), consumeDone_(false), consumeSucceeded_(false),
           consumed_(false), failureStatus_(false), passwordVisible_(false)
     {
+        // The default service has module lifetime. Injected services are shared
+        // with any helper that outlives GetSerialization.
+        if (!authService_)
+            authService_ = std::shared_ptr<IAuthService>(std::shared_ptr<IAuthService>{},
+                                                         &DefaultAuthService());
         lockInitialized_ = InitializeCriticalSectionEx(&lock_, 0, 0) != FALSE;
         ModuleObjectCreated();
     }
@@ -194,9 +168,12 @@ namespace NfcAuth
         if (!object) return E_POINTER;
         *object = nullptr;
         if (riid == IID_IUnknown || riid == IID_ICredentialProviderCredential)
-            *object = static_cast<ICredentialProviderCredential*>(this);
+            *object = static_cast<ICredentialProviderCredential*>(
+                static_cast<ICredentialProviderCredential2*>(this));
         else if (riid == IID_IConnectableCredentialProviderCredential)
             *object = static_cast<IConnectableCredentialProviderCredential*>(this);
+        else if (riid == IID_ICredentialProviderCredential2)
+            *object = static_cast<ICredentialProviderCredential2*>(this);
         else
             return E_NOINTERFACE;
         AddRef();
@@ -213,6 +190,14 @@ namespace NfcAuth
         const LONG refs = InterlockedDecrement(&refCount_);
         if (refs == 0) delete this;
         return static_cast<ULONG>(refs);
+    }
+
+    HRESULT Credential::GetUserSid(LPWSTR* sid)
+    {
+        if (!sid) return E_POINTER;
+        *sid = nullptr;
+        if (userSid_.empty()) return S_FALSE;
+        return SHStrDupW(userSid_.c_str(), sid);
     }
 
     HRESULT Credential::Advise(ICredentialProviderCredentialEvents* events)
@@ -238,7 +223,15 @@ namespace NfcAuth
         // Optional: without it the tile still works, it just never submits by itself.
         IStream* marshaledProvider = nullptr;
         UINT_PTR providerContext = 0;
-        if (owner_ && FAILED(owner_->MarshalEventsForWorker(&marshaledProvider, &providerContext)))
+        Provider* owner = nullptr;
+        EnterCriticalSection(&lock_);
+        owner = owner_;
+        if (owner) owner->AddRef();
+        LeaveCriticalSection(&lock_);
+        const HRESULT providerMarshalResult = owner
+            ? owner->MarshalEventsForWorker(&marshaledProvider, &providerContext) : S_OK;
+        if (owner) owner->Release();
+        if (FAILED(providerMarshalResult))
         {
             if (marshaledProvider) marshaledProvider->Release();
             marshaledProvider = nullptr;
@@ -374,8 +367,14 @@ namespace NfcAuth
         pendingStopEvent_ = nullptr;
         HANDLE pendingWakeEvent = pendingWakeEvent_;
         pendingWakeEvent_ = nullptr;
-        ClearPasswordLocked();
-        ClearTapLocked();
+        // LogonUI un-advises and re-advises every tile after CredentialsChanged. An armed,
+        // still-valid tap must survive that, otherwise auto sign-in is cancelled the moment
+        // it is requested. It lapses on its own when the tap expires.
+        if (!(autoLogonArmed_ && IsTapCurrentLocked(GetTickCount64())))
+        {
+            ClearPasswordLocked();
+            ClearTapLocked();
+        }
         failureStatus_ = false;
         LeaveCriticalSection(&lock_);
         if (events) events->Release();
@@ -409,6 +408,69 @@ namespace NfcAuth
         }
         if (previous) previous->Release();
         if (!lockInitialized_ && users) users->Release();
+    }
+
+    HRESULT Credential::SetCredentialUser(ICredentialProviderUser* user) noexcept
+    {
+        if (!user) return E_INVALIDARG;
+
+        PWSTR providedSid = nullptr;
+        PWSTR qualifiedName = nullptr;
+        HRESULT sidResult = user->GetSid(&providedSid);
+        const HRESULT nameResult = user->GetStringValue(
+            PKEY_Identity_QualifiedUserName, &qualifiedName);
+        if (FAILED(sidResult) || !providedSid || FAILED(nameResult) || !qualifiedName)
+        {
+            if (providedSid) CoTaskMemFree(providedSid);
+            if (qualifiedName) CoTaskMemFree(qualifiedName);
+            return E_FAIL;
+        }
+
+        std::wstring identity;
+        std::wstring resolvedSid;
+        PSID binarySid = nullptr;
+        try
+        {
+            if (!ConvertStringSidToSidW(providedSid, &binarySid) ||
+                !IsValidSid(binarySid))
+            {
+                LocalFree(binarySid);
+                CoTaskMemFree(providedSid);
+                CoTaskMemFree(qualifiedName);
+                return E_INVALIDARG;
+            }
+
+            identity.assign(qualifiedName);
+            if (identity.empty())
+            {
+                LocalFree(binarySid);
+                CoTaskMemFree(providedSid);
+                CoTaskMemFree(qualifiedName);
+                return E_FAIL;
+            }
+            wchar_t machine[MAX_COMPUTERNAME_LENGTH + 1] = {};
+            DWORD size = ARRAYSIZE(machine);
+            if (GetComputerNameW(machine, &size)) localMachine_.assign(machine, size);
+            else localMachine_.clear();
+            resolvedSid = providedSid;
+
+            LocalFree(binarySid);
+            binarySid = nullptr;
+            CoTaskMemFree(providedSid);
+            providedSid = nullptr;
+            CoTaskMemFree(qualifiedName);
+            qualifiedName = nullptr;
+            userIdentity_ = std::move(identity);
+            userSid_ = std::move(resolvedSid);
+            return S_OK;
+        }
+        catch (...)
+        {
+            if (binarySid) LocalFree(binarySid);
+            if (providedSid) CoTaskMemFree(providedSid);
+            if (qualifiedName) CoTaskMemFree(qualifiedName);
+            return E_OUTOFMEMORY;
+        }
     }
 
     HRESULT Credential::SetSelected(BOOL* autoLogon)
@@ -576,18 +638,32 @@ namespace NfcAuth
 
     bool Credential::WantsAutoLogon() noexcept
     {
-        if (!lockInitialized_) return false;
+        if (!lockInitialized_)
+        {
+            DiagLog(L"Credential WantsAutoLogon wants=0 autoLogonArmed=0 tapCurrent=0 passwordEmpty=1 lockInitialized=0");
+            return false;
+        }
         const ULONGLONG now = GetTickCount64();
         EnterCriticalSection(&lock_);
-        const bool wants = autoLogonArmed_ && IsTapCurrentLocked(now) && !password_.empty();
+        const bool autoLogonArmed = autoLogonArmed_;
+        const bool tapCurrent = IsTapCurrentLocked(now);
+        const bool passwordEmpty = password_.empty();
+        const bool wants = autoLogonArmed && tapCurrent && !passwordEmpty;
         LeaveCriticalSection(&lock_);
+        DiagLog(L"Credential WantsAutoLogon wants=%u autoLogonArmed=%u tapCurrent=%u passwordEmpty=%u",
+                wants ? 1u : 0u, autoLogonArmed ? 1u : 0u,
+                tapCurrent ? 1u : 0u, passwordEmpty ? 1u : 0u);
         return wants;
     }
 
     // Worker-thread only: the sink is a proxy marshaled for this apartment.
     void Credential::RequestAutoLogon() noexcept
     {
-        if (!lockInitialized_) return;
+        if (!lockInitialized_)
+        {
+            DiagLog(L"Credential RequestAutoLogon eventsSinkExisted=0 invoked=0 reason=lock_uninitialized");
+            return;
+        }
         ICredentialProviderEvents* events = nullptr;
         UINT_PTR context = 0;
         EnterCriticalSection(&lock_);
@@ -598,7 +674,10 @@ namespace NfcAuth
             if (events) events->AddRef();
         }
         LeaveCriticalSection(&lock_);
+        DiagLog(L"Credential RequestAutoLogon eventsSinkExisted=%u invoked=%u",
+                events ? 1u : 0u, events ? 1u : 0u);
         if (!events) return;
+        DiagLog(L"Credential CredentialsChanged invoking=1 source=RequestAutoLogon");
         events->CredentialsChanged(context);
         events->Release();
     }
@@ -609,9 +688,9 @@ namespace NfcAuth
                                         const std::wstring& storedUser,
                                         const std::wstring& storedPassword) noexcept
     {
-        if (storedCredentialRejected_) return false;
-        if (tapUser.empty() || storedUser.empty() || storedPassword.empty()) return false;
-        if (CompareStringOrdinal(tapUser.c_str(), -1, storedUser.c_str(), -1, TRUE) != CSTR_EQUAL)
+        const AccountBinding binding(userIdentity_, localMachine_);
+        if (storedCredentialRejected_ || storedPassword.empty() ||
+            !binding.CanUseStored(tapUser, storedUser))
             return false;
         try
         {
@@ -628,7 +707,8 @@ namespace NfcAuth
 
     bool Credential::IsTapCurrentLocked(ULONGLONG now) const noexcept
     {
-        if (!tapKnown_) return false;
+        if (!tapKnown_ || !AccountBinding(userIdentity_, localMachine_).Matches(tapUser_))
+            return false;
         if (consumed_)
         {
             // The token is spent, so its TTL no longer applies, but the
@@ -652,6 +732,7 @@ namespace NfcAuth
         consumeRequested_ = false;
         consumeInFlight_ = false;
         requestedNonce_.clear();
+        timedOutConsume_.reset();
         consumeDone_ = false;
         consumeSucceeded_ = false;
         consumed_ = false;
@@ -675,10 +756,12 @@ namespace NfcAuth
         LeaveCriticalSection(&lock_);
         if (!events) return;
 
-        events->SetFieldString(this, FieldStatus, status.c_str());
-        events->SetFieldState(this, FieldPassword,
+        auto* credential = static_cast<ICredentialProviderCredential*>(
+            static_cast<ICredentialProviderCredential2*>(this));
+        events->SetFieldString(credential, FieldStatus, status.c_str());
+        events->SetFieldState(credential, FieldPassword,
             passwordVisible ? CPFS_DISPLAY_IN_SELECTED_TILE : CPFS_HIDDEN);
-        events->SetFieldInteractiveState(this, FieldPassword,
+        events->SetFieldInteractiveState(credential, FieldPassword,
             passwordVisible ? CPFIS_NONE : CPFIS_DISABLED);
         events->Release();
     }
@@ -707,9 +790,38 @@ namespace NfcAuth
 
     void Credential::ApplyStatusResult(PipeResult result) noexcept
     {
+        if (result.kind == PipeResultKind::Tap &&
+            !AccountBinding(userIdentity_, localMachine_).Matches(result.user))
+        {
+            // This tile has no usable tap. Revoke any previous state; never
+            // expose a password field that cannot complete the sign-in.
+            if (!lockInitialized_) return;
+            bool changed = false;
+            std::wstring status;
+            try
+            {
+                EnterCriticalSection(&lock_);
+                changed = statusText_ != kStatusPrompt || passwordVisible_;
+                ClearTapLocked();
+                ClearPasswordLocked();
+                failureStatus_ = false;
+                statusText_ = kStatusPrompt;
+                status = statusText_;
+                LeaveCriticalSection(&lock_);
+            }
+            catch (...)
+            {
+                LeaveCriticalSection(&lock_);
+                return;
+            }
+            if (changed) NotifyFields(status, false, true);
+            return;
+        }
+
         bool changed = false;
         bool visible = false;
         bool armed = false;
+        bool preserveArmedTap = false;
         std::wstring status;
 
         // Arm each tap at most once. A status poll keeps reporting the same live
@@ -719,6 +831,8 @@ namespace NfcAuth
         bool armAttempt = false;
         std::wstring storedUser;
         SecureWString storedPassword;
+        bool storedCredentialLoaded = false;
+        DWORD storedCredentialError = ERROR_SUCCESS;
         if (result.kind == PipeResultKind::Tap && !result.nonce.empty() &&
             result.nonce != armAttemptedNonce_)
         {
@@ -734,10 +848,20 @@ namespace NfcAuth
             }
             // Read outside the lock: it touches the disk and DPAPI, and
             // GetSerialization must not block behind that on the UI thread.
-            if (armAttempt && !LoadStoredCredential(&storedUser, &storedPassword.value))
+            if (armAttempt)
             {
-                storedUser.clear();
-                storedPassword.value.clear();
+                SetLastError(ERROR_SUCCESS);
+                storedCredentialLoaded = LoadStoredCredential(
+                    &storedUser, &storedPassword.value);
+                storedCredentialError = GetLastError();
+                DiagLog(L"Credential stored_credential_loaded=%u get_last_error=%lu storedUser=%s",
+                        storedCredentialLoaded ? 1u : 0u, storedCredentialError,
+                        storedUser.c_str());
+                if (!storedCredentialLoaded)
+                {
+                    storedUser.clear();
+                    storedPassword.value.clear();
+                }
             }
         }
 
@@ -749,12 +873,17 @@ namespace NfcAuth
             const bool oldVisible = passwordVisible_;
             if (result.kind == PipeResultKind::Tap)
             {
+                preserveArmedTap = ShouldPreserveArmedTap(
+                    autoLogonArmed_, IsTapCurrentLocked(GetTickCount64()),
+                    tapNonce_, std::string_view(result.nonce));
                 if (!tapKnown_ || tapNonce_ != result.nonce)
                 {
                     ClearPasswordLocked();
+                    autoLogonArmed_ = false;
                     consumeRequested_ = false;
                     consumeInFlight_ = false;
                     requestedNonce_.clear();
+                    timedOutConsume_.reset();
                     consumeDone_ = false;
                     consumeSucceeded_ = false;
                     consumed_ = false;
@@ -772,6 +901,11 @@ namespace NfcAuth
                     statusText_ = kStatusSigningIn;
                     armed = true;
                 }
+                else if (preserveArmedTap)
+                {
+                    // Repeated status polls refresh the live tap but must not
+                    // replace the in-flight auto-logon presentation.
+                }
                 else
                 {
                     passwordVisible_ = true;
@@ -780,7 +914,14 @@ namespace NfcAuth
             }
             else if (result.kind == PipeResultKind::NoTap)
             {
-                if (consumed_ && tapKnown_)
+                preserveArmedTap = ShouldPreserveArmedTap(
+                    autoLogonArmed_, IsTapCurrentLocked(GetTickCount64()),
+                    tapNonce_, std::nullopt);
+                if (preserveArmedTap)
+                {
+                    // A transient empty poll cannot revoke a still-live arm.
+                }
+                else if (consumed_ && tapKnown_)
                 {
                     statusText_ = kStatusAuthenticated;
                     passwordVisible_ = true;
@@ -794,7 +935,14 @@ namespace NfcAuth
             }
             else
             {
-                if (consumed_ && tapKnown_)
+                preserveArmedTap = ShouldPreserveArmedTap(
+                    autoLogonArmed_, IsTapCurrentLocked(GetTickCount64()),
+                    tapNonce_, std::nullopt);
+                if (preserveArmedTap)
+                {
+                    // Service loss cannot revoke a still-live arm.
+                }
+                else if (consumed_ && tapKnown_)
                 {
                     statusText_ = kStatusAuthenticated;
                     passwordVisible_ = true;
@@ -820,6 +968,45 @@ namespace NfcAuth
         if (armed) RequestAutoLogon();
     }
 
+    bool Credential::ApplyConsumeResultLocked(const std::string& nonce, const PipeResult& result)
+    {
+        // The tap may have been replaced while the pipe call ran without lock_.
+        if (!tapKnown_ || tapNonce_ != nonce || !consumeInFlight_ || requestedNonce_ != nonce)
+            return false;
+
+        consumeRequested_ = false;
+        consumeInFlight_ = false;
+        requestedNonce_.clear();
+        consumeDone_ = true;
+        consumeSucceeded_ = IsConsumeAccepted(result);
+        consumed_ = consumeSucceeded_;
+        if (consumed_)
+        {
+            consumedAt_ = GetTickCount64();
+            failureStatus_ = false;
+            statusText_ = autoLogonArmed_ ? kStatusSigningIn : kStatusAuthenticated;
+            passwordVisible_ = !autoLogonArmed_;
+        }
+        else if (result.kind == PipeResultKind::ServiceUnavailable &&
+                 ShouldPreserveArmedTap(autoLogonArmed_, IsTapCurrentLocked(GetTickCount64()),
+                                        tapNonce_, std::string_view(nonce)))
+        {
+            consumeDone_ = false;
+            failureStatus_ = false;
+            statusText_ = kStatusSigningIn;
+            passwordVisible_ = false;
+        }
+        else
+        {
+            failureStatus_ = true;
+            ClearPasswordLocked();
+            ClearTapLocked();
+            statusText_ = result.kind == PipeResultKind::ServiceUnavailable
+                ? kStatusUnavailable : kStatusAuthenticationFailed;
+        }
+        return true;
+    }
+
     void Credential::ApplyConsumeResult(const std::string& nonce, PipeResult result) noexcept
     {
         bool changed = false;
@@ -830,41 +1017,11 @@ namespace NfcAuth
         {
             if (!lockInitialized_) return;
             EnterCriticalSection(&lock_);
-            if (tapKnown_ && tapNonce_ == nonce)
+            const std::wstring oldStatus = statusText_;
+            const bool oldVisible = passwordVisible_;
+            if (ApplyConsumeResultLocked(nonce, result))
             {
-                const std::wstring oldStatus = statusText_;
-                const bool oldVisible = passwordVisible_;
-                consumeRequested_ = false;
-                consumeInFlight_ = false;
-                requestedNonce_.clear();
-                consumeDone_ = true;
-                consumeSucceeded_ = IsConsumeAccepted(result);
-                if (consumeSucceeded_)
-                {
-                    consumed_ = true;
-                    consumedAt_ = GetTickCount64();
-                    failureStatus_ = false;
-                    if (autoLogonArmed_)
-                    {
-                        statusText_ = kStatusSigningIn;
-                        passwordVisible_ = false;
-                        resumeAutoLogon = true;
-                    }
-                    else
-                    {
-                        statusText_ = kStatusAuthenticated;
-                        passwordVisible_ = true;
-                    }
-                }
-                else
-                {
-                    consumed_ = false;
-                    failureStatus_ = true;
-                    ClearPasswordLocked();
-                    ClearTapLocked();
-                    statusText_ = result.kind == PipeResultKind::ServiceUnavailable
-                        ? kStatusUnavailable : kStatusAuthenticationFailed;
-                }
+                resumeAutoLogon = consumed_ && autoLogonArmed_;
                 visible = passwordVisible_;
                 status = statusText_;
                 changed = oldStatus != statusText_ || oldVisible != passwordVisible_;
@@ -1121,20 +1278,30 @@ namespace NfcAuth
         CREDENTIAL_PROVIDER_CREDENTIAL_SERIALIZATION* serialization,
         LPWSTR* statusText, CREDENTIAL_PROVIDER_STATUS_ICON* statusIcon)
     {
-        if (!response || !serialization || !statusText || !statusIcon) return E_POINTER;
-        *response = CPGSR_NO_CREDENTIAL_NOT_FINISHED;
-        ZeroMemory(serialization, sizeof(*serialization));
-        *statusText = nullptr;
-        *statusIcon = CPSI_NONE;
+        DiagLog(L"Credential GetSerialization entry response_ptr=%u serialization_ptr=%u statusText_ptr=%u statusIcon_ptr=%u",
+                response ? 1u : 0u, serialization ? 1u : 0u,
+                statusText ? 1u : 0u, statusIcon ? 1u : 0u);
+        if (response) *response = CPGSR_NO_CREDENTIAL_NOT_FINISHED;
+        if (serialization) ZeroMemory(serialization, sizeof(*serialization));
+        if (statusText) *statusText = nullptr;
+        if (statusIcon) *statusIcon = CPSI_NONE;
+        const auto finish = [&](HRESULT result, const wchar_t* reason) noexcept
+        {
+            const int responseValue = response ? static_cast<int>(*response) : -1;
+            DiagLog(L"Credential GetSerialization exit response=%d hr=0x%08X reason=%s",
+                    responseValue, static_cast<unsigned int>(result), reason);
+            return result;
+        };
+        if (!response || !serialization || !statusText || !statusIcon)
+            return finish(E_POINTER, L"invalid_arguments");
         if (!lockInitialized_)
-            return SetOptionalStatus(statusText, statusIcon, kStatusUnavailable);
+            return finish(SetOptionalStatus(statusText, statusIcon, kStatusUnavailable),
+                          L"lock_uninitialized");
 
         SecureWString password;
         std::wstring identity;
         CREDENTIAL_PROVIDER_USAGE_SCENARIO scenario = CPUS_INVALID;
-        ICredentialProviderUserArray* users = nullptr;
         std::string selectedNonce;
-        bool resolvedFromUsers = false;
         bool tapExpired = false;
         bool passwordMissing = false;
         std::wstring currentStatus;
@@ -1157,67 +1324,44 @@ namespace NfcAuth
             }
             else
             {
-                identity = tapUser_;
-                scenario = scenario_;
+                identity = userIdentity_;
                 selectedNonce = tapNonce_;
-                users = users_;
-                if (users) users->AddRef();
             }
             LeaveCriticalSection(&lock_);
         }
         catch (...)
         {
             LeaveCriticalSection(&lock_);
-            if (users) users->Release();
             SetDisplayStatus(kStatusSerializationFailed, false);
-            return SetOptionalStatus(statusText, statusIcon, kStatusSerializationFailed);
+            return finish(SetOptionalStatus(statusText, statusIcon, kStatusSerializationFailed),
+                          L"tap_snapshot_exception");
         }
 
         if (tapExpired)
         {
             NotifyFields(currentStatus, false, true);
-            return SetOptionalStatus(statusText, statusIcon,
-                currentStatus.empty() ? kStatusPrompt : currentStatus.c_str());
+            return finish(SetOptionalStatus(statusText, statusIcon,
+                currentStatus.empty() ? kStatusPrompt : currentStatus.c_str()), L"tap_expired");
         }
         if (passwordMissing)
-            return SetOptionalStatus(statusText, statusIcon, kStatusPasswordRequired);
+            return finish(SetOptionalStatus(statusText, statusIcon, kStatusPasswordRequired),
+                          L"password_missing");
 
-        if (identity.empty() && scenario == CPUS_UNLOCK_WORKSTATION)
+        if (identity.empty())
         {
-            UnlockUserResult userResult = UnlockUserResult::Missing;
-            try { userResult = GetUnlockUser(users, &identity); }
-            catch (...) { userResult = UnlockUserResult::Missing; }
-            if (userResult == UnlockUserResult::Ambiguous)
-            {
-                if (users) users->Release();
-                SetDisplayStatus(kStatusUserAmbiguous, false);
-                return SetOptionalStatus(statusText, statusIcon, kStatusUserAmbiguous);
-            }
-            if (userResult != UnlockUserResult::Found)
-            {
-                if (users) users->Release();
-                SetDisplayStatus(kStatusUserMissing, false);
-                return SetOptionalStatus(statusText, statusIcon, kStatusUserMissing);
-            }
-            resolvedFromUsers = true;
-        }
-        else if (identity.empty())
-        {
-            if (users) users->Release();
             SetDisplayStatus(kStatusUserMissing, false);
-            return SetOptionalStatus(statusText, statusIcon, kStatusUserMissing);
+            return finish(SetOptionalStatus(statusText, statusIcon, kStatusUserMissing),
+                          L"user_missing");
         }
 
         SubmitAction action = SubmitAction::NoTap;
         bool notify = false;
         bool visible = false;
         bool readyToSerialize = false;
-        const ULONGLONG submitTime = GetTickCount64();
         try
         {
             EnterCriticalSection(&lock_);
-            if (!IsTapCurrentLocked(submitTime) || tapNonce_ != selectedNonce ||
-                (resolvedFromUsers && users_ != users))
+            if (!IsTapCurrentLocked(GetTickCount64()) || tapNonce_ != selectedNonce)
             {
                 currentStatus = failureStatus_ && !statusText_.empty()
                     ? statusText_ : std::wstring(kStatusPrompt);
@@ -1228,6 +1372,7 @@ namespace NfcAuth
                 SubmitSnapshot snapshot;
                 snapshot.tapCurrent = true;
                 snapshot.passwordPresent = !password_.empty();
+                snapshot.autoLogonArmed = autoLogonArmed_;
                 snapshot.consumed = consumed_;
                 snapshot.consumeDone = consumeDone_;
                 snapshot.consumeSucceeded = consumeSucceeded_;
@@ -1235,6 +1380,11 @@ namespace NfcAuth
                 snapshot.consumeInFlight = consumeInFlight_;
                 snapshot.currentNonce = tapNonce_;
                 snapshot.pendingNonce = requestedNonce_;
+                if (!timedOutConsume_.expired())
+                {
+                    snapshot.consumeInFlight = true;
+                    snapshot.pendingNonce = tapNonce_;
+                }
                 SubmitDecision decision = DecideSubmission(snapshot);
                 action = decision.action;
 
@@ -1256,12 +1406,56 @@ namespace NfcAuth
                     if (wakeEvent_) SetEvent(wakeEvent_);
                     break;
                 case SubmitAction::WaitForConsume:
-                    currentStatus = statusText_.empty() ? kStatusChecking : statusText_;
+                    currentStatus = autoLogonArmed_ ? kStatusSigningIn :
+                        (statusText_.empty() ? kStatusChecking : statusText_);
                     break;
                 case SubmitAction::ConsumeFailed:
                     currentStatus = statusText_.empty()
                         ? kStatusAuthenticationFailed : statusText_;
                     break;
+                case SubmitAction::ConsumeSynchronously:
+                {
+                    // Claim this nonce before releasing the lock. The worker only
+                    // takes queued requests and a concurrent submit sees it in flight.
+                    requestedNonce_ = std::move(decision.nonce);
+                    consumeRequested_ = false;
+                    consumeInFlight_ = true;
+                    LeaveCriticalSection(&lock_);
+                    const auto attempt = ConsumeOnHelperThread(authService_, selectedNonce);
+                    const PipeResult& result = attempt.result;
+                    DiagLog(L"Credential GetSerialization sync_consume kind=%d accepted=%u",
+                            static_cast<int>(result.kind), IsConsumeAccepted(result) ? 1u : 0u);
+                    EnterCriticalSection(&lock_);
+
+                    if (!ApplyConsumeResultLocked(selectedNonce, result))
+                    {
+                        action = SubmitAction::NoTap;
+                        currentStatus = statusText_;
+                        break;
+                    }
+                    if (!consumed_)
+                    {
+                        if (autoLogonArmed_) timedOutConsume_ = attempt.pending;
+                        action = SubmitAction::ConsumeFailed;
+                        currentStatus = statusText_;
+                        notify = failureStatus_;
+                        break;
+                    }
+                    // A disconnect or deselection may have cleared the password.
+                    if (!autoLogonArmed_ || password_.empty())
+                    {
+                        ClearPasswordLocked();
+                        ClearTapLocked();
+                        action = SubmitAction::NoTap;
+                        statusText_ = failureStatus_ ? kStatusAuthenticationFailed : kStatusPrompt;
+                        currentStatus = statusText_;
+                        notify = true;
+                        break;
+                    }
+                    decision.action = SubmitAction::Serialize;
+                    action = decision.action;
+                }
+                [[fallthrough]];
                 case SubmitAction::Serialize:
                     if (!TakePasswordForSerialization(decision, password_, &password.value))
                     {
@@ -1287,11 +1481,10 @@ namespace NfcAuth
         catch (...)
         {
             LeaveCriticalSection(&lock_);
-            if (users) users->Release();
             SetDisplayStatus(kStatusSerializationFailed, false);
-            return SetOptionalStatus(statusText, statusIcon, kStatusSerializationFailed);
+            return finish(SetOptionalStatus(statusText, statusIcon, kStatusSerializationFailed),
+                          L"submit_decision_exception");
         }
-        if (users) users->Release();
 
         if (!readyToSerialize)
         {
@@ -1299,20 +1492,25 @@ namespace NfcAuth
             switch (action)
             {
             case SubmitAction::PasswordRequired:
-                return SetOptionalStatus(statusText, statusIcon, kStatusPasswordRequired);
+                return finish(SetOptionalStatus(statusText, statusIcon, kStatusPasswordRequired),
+                              L"submit_password_required");
+            case SubmitAction::ConsumeSynchronously:
             case SubmitAction::ConsumeFailed:
-                return SetOptionalStatus(statusText, statusIcon,
-                    currentStatus.empty() ? kStatusAuthenticationFailed : currentStatus.c_str());
+                return finish(SetOptionalStatus(statusText, statusIcon,
+                    currentStatus.empty() ? kStatusAuthenticationFailed : currentStatus.c_str()),
+                    L"submit_consume_failed");
             case SubmitAction::WaitForConsume:
-                return SetOptionalStatus(statusText, statusIcon,
-                    currentStatus.empty() ? kStatusChecking : currentStatus.c_str());
+                return finish(SetOptionalStatus(statusText, statusIcon,
+                    currentStatus.empty() ? kStatusChecking : currentStatus.c_str()),
+                    L"submit_wait_for_consume");
             case SubmitAction::RequestConsume:
-                // GetSerialization cannot resume asynchronously after the worker's consume call.
-                // The first press queues consume and returns unfinished; the next press serializes.
-                return SetOptionalStatus(statusText, statusIcon, kStatusChecking);
+                // Manual entry queues consume on the first press and serializes on the next.
+                return finish(SetOptionalStatus(statusText, statusIcon, kStatusChecking),
+                              L"submit_request_consume");
             case SubmitAction::NoTap:
-                return SetOptionalStatus(statusText, statusIcon,
-                    currentStatus.empty() ? kStatusPrompt : currentStatus.c_str());
+                return finish(SetOptionalStatus(statusText, statusIcon,
+                    currentStatus.empty() ? kStatusPrompt : currentStatus.c_str()),
+                    L"submit_no_tap");
             case SubmitAction::Serialize:
                 break;
             }
@@ -1326,7 +1524,8 @@ namespace NfcAuth
         if (!splitOk)
         {
             SetDisplayStatus(kStatusUserMissing, false);
-            return SetOptionalStatus(statusText, statusIcon, kStatusUserMissing);
+            return finish(SetOptionalStatus(statusText, statusIcon, kStatusUserMissing),
+                          L"identity_split_failed");
         }
 
         BYTE* buffer = nullptr;
@@ -1339,7 +1538,8 @@ namespace NfcAuth
         if (FAILED(packResult))
         {
             SetDisplayStatus(kStatusSerializationFailed, false);
-            return SetOptionalStatus(statusText, statusIcon, kStatusSerializationFailed);
+            return finish(SetOptionalStatus(statusText, statusIcon, kStatusSerializationFailed),
+                          L"kerberos_pack_failed");
         }
 
         ULONG packageId = 0;
@@ -1348,7 +1548,8 @@ namespace NfcAuth
         {
             SecureFreeKerbBuffer(buffer, bufferSize);
             SetDisplayStatus(kStatusSerializationFailed, false);
-            return SetOptionalStatus(statusText, statusIcon, kStatusSerializationFailed);
+            return finish(SetOptionalStatus(statusText, statusIcon, kStatusSerializationFailed),
+                          L"negotiate_package_failed");
         }
 
         serialization->ulAuthenticationPackage = packageId;
@@ -1357,12 +1558,14 @@ namespace NfcAuth
         serialization->clsidCredentialProvider = CLSID_NfcCredentialProvider;
         *response = CPGSR_RETURN_CREDENTIAL_FINISHED;
         *statusIcon = CPSI_NONE;
-        return S_OK;
+        return finish(S_OK, L"credential_finished");
     }
 
-    HRESULT Credential::ReportResult(NTSTATUS status, NTSTATUS, LPWSTR* statusText,
+    HRESULT Credential::ReportResult(NTSTATUS status, NTSTATUS subStatus, LPWSTR* statusText,
                                       CREDENTIAL_PROVIDER_STATUS_ICON* statusIcon)
     {
+        DiagLog(L"Credential ReportResult status=0x%08X substatus=0x%08X",
+                static_cast<unsigned int>(status), static_cast<unsigned int>(subStatus));
         if (statusText) *statusText = nullptr;
         if (statusIcon) *statusIcon = CPSI_NONE;
         if (lockInitialized_)

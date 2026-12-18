@@ -246,72 +246,152 @@ if (-not (Test-Path -LiteralPath $dllSource)) {
     throw "The Credential Provider DLL was not found: $dllSource"
 }
 
-Write-Step 'Stopping anything already running'
-$existingService = Get-Service -Name $serviceName -ErrorAction SilentlyContinue
-if ($existingService -and $existingService.Status -ne 'Stopped') {
-    Stop-Service -Name $serviceName -Force
-    Write-Note "Stopped $serviceName"
-}
-if (Test-Path -LiteralPath $dllTarget) {
-    & regsvr32.exe /s /u $dllTarget
-    Write-Note 'Unregistered the previously installed DLL'
+# Run all staging and stale-backup checks BEFORE interrupting a working
+# reader. A loaded DLL from a previous update may still be locked by LogonUI.
+function Invoke-NfcUpdate {
+    param(
+        [Parameter(Mandatory)][string]$Name,
+        [Parameter(Mandatory)][scriptblock]$Prepare,
+        [Parameter(Mandatory)][scriptblock]$Replace
+    )
+
+    try { $service = Get-Service -Name $Name -ErrorAction Stop }
+    catch {
+        # Only a missing service means a fresh install; do not treat an
+        # access error as permission to overwrite a running service.
+        if ($_.FullyQualifiedErrorId -notlike 'NoServiceFoundForGivenName,*') { throw }
+        $service = $null
+    }
+
+    & $Prepare
+    if ($service) { $service.Refresh() }
+    $wasRunning = $service -and $service.Status -eq 'Running'
+    $timeout = [TimeSpan]::FromSeconds(30)
+    try {
+        if ($service) {
+            if ($service.Status -notin @('Stopped', 'StopPending')) {
+                Stop-Service -Name $Name -NoWait -ErrorAction Stop
+            }
+            $service.WaitForStatus('Stopped', $timeout)
+            $service.Refresh()
+            if ($service.Status -ne 'Stopped') { throw "$Name did not stop; update cancelled." }
+        }
+        & $Replace
+    }
+    catch {
+        $failure = $_
+        if ($wasRunning) {
+            try {
+                $service.Refresh()
+                if ($service.Status -eq 'StopPending') {
+                    $service.WaitForStatus('Stopped', $timeout)
+                    $service.Refresh()
+                }
+                if ($service.Status -eq 'Stopped') {
+                    Start-Service -Name $Name -ErrorAction Stop
+                    $service.WaitForStatus('Running', $timeout)
+                }
+            }
+            catch { Write-Warning "Could not restart $Name after the failed update: $($_.Exception.Message)" }
+        }
+        throw $failure
+    }
 }
 
-Write-Step 'Installing the Credential Provider'
+$dllStaged = "$dllTarget.installing.$([Guid]::NewGuid().ToString('N'))"
+$dllBackup = "$dllTarget.previous"
+$hadTarget = Test-Path -LiteralPath $dllTarget
 try {
-    Copy-Item -LiteralPath $dllSource -Destination $dllTarget -Force
-}
-catch {
-    throw ("The DLL is in use and could not be replaced. Sign out or reboot, " +
-           "then run this script again. ($($_.Exception.Message))")
-}
-& regsvr32.exe /s $dllTarget
-if ($LASTEXITCODE -ne 0) { throw "regsvr32 failed with exit code $LASTEXITCODE." }
-Write-Note "Registered $dllTarget"
+    Invoke-NfcUpdate -Name $serviceName -Prepare {
+        Write-Step 'Preparing the Credential Provider'
+        if ($hadTarget -and (Test-Path -LiteralPath $dllBackup)) {
+            try { Remove-Item -LiteralPath $dllBackup -Force -ErrorAction Stop }
+            catch { throw 'The previous provider is still in use. Leave the service running, sign out or restart, then retry.' }
+        }
+        Copy-Item -LiteralPath $dllSource -Destination $dllStaged -Force -ErrorAction Stop
+    } -Replace {
+        Write-Step 'Installing the Credential Provider'
+        $providerInstalled = $false
+        try {
+            # A loaded DLL cannot be overwritten, but it can usually be renamed on the same volume.
+            if ($hadTarget) { Move-Item -LiteralPath $dllTarget -Destination $dllBackup -Force }
+            Move-Item -LiteralPath $dllStaged -Destination $dllTarget -Force
+            & regsvr32.exe /s $dllTarget | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "regsvr32 failed with exit code $LASTEXITCODE." }
+            $providerInstalled = $true
+            Write-Note "Registered $dllTarget"
+        }
+        catch {
+            $installError = $_
+            if ($hadTarget -and (Test-Path -LiteralPath $dllBackup)) {
+                Remove-Item -LiteralPath $dllTarget -Force -ErrorAction SilentlyContinue
+                try {
+                    Move-Item -LiteralPath $dllBackup -Destination $dllTarget -Force
+                    & regsvr32.exe /s $dllTarget | Out-Null
+                }
+                catch { Write-Note "Could not restore the previous provider: $($_.Exception.Message)" }
+            }
+            throw $installError
+        }
+        finally {
+            if ($providerInstalled -and (Test-Path -LiteralPath $dllBackup)) {
+                try { Remove-Item -LiteralPath $dllBackup -Force }
+                catch { Write-Note 'The old provider copy is still loaded. Sign out or restart before the next update.' }
+            }
+        }
 
-Write-Step 'Copying the service to a protected location'
-foreach ($subdirectory in @('src', 'tools')) {
-    $destination = Join-Path $installRoot $subdirectory
-    New-Item -ItemType Directory -Path $destination -Force | Out-Null
-}
+        Write-Step 'Copying the service to a protected location'
+        foreach ($subdirectory in @('src', 'tools')) {
+            $destination = Join-Path $installRoot $subdirectory
+            New-Item -ItemType Directory -Path $destination -Force | Out-Null
+        }
 
-# Protect the tree explicitly rather than trusting whatever Program Files
-# happens to be configured with: full control for SYSTEM and Administrators,
-# read and execute for everyone else.
-$acl = Get-Acl -LiteralPath $installRoot
-$acl.SetAccessRuleProtection($true, $false)
-foreach ($rule in @($acl.Access)) { $null = $acl.RemoveAccessRule($rule) }
-$inherit = [System.Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
-$propagation = [System.Security.AccessControl.PropagationFlags]::None
-foreach ($grant in @(
-    @('S-1-5-18', 'FullControl'),
-    @('S-1-5-32-544', 'FullControl'),
-    @('S-1-5-32-545', 'ReadAndExecute')
-)) {
-    $identity = New-Object System.Security.Principal.SecurityIdentifier($grant[0])
-    $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule(
-        $identity, $grant[1], $inherit, $propagation, 'Allow')))
-}
-Set-Acl -LiteralPath $installRoot -AclObject $acl
+        # Protect the tree explicitly rather than trusting whatever Program Files
+        # happens to be configured with: full control for SYSTEM and Administrators,
+        # read and execute for everyone else.
+        $acl = Get-Acl -LiteralPath $installRoot
+        $acl.SetAccessRuleProtection($true, $false)
+        foreach ($rule in @($acl.Access)) { $null = $acl.RemoveAccessRule($rule) }
+        $inherit = [System.Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
+        $propagation = [System.Security.AccessControl.PropagationFlags]::None
+        foreach ($grant in @(
+            @('S-1-5-18', 'FullControl'),
+            @('S-1-5-32-544', 'FullControl'),
+            @('S-1-5-32-545', 'ReadAndExecute')
+        )) {
+            $identity = New-Object System.Security.Principal.SecurityIdentifier($grant[0])
+            $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule(
+                $identity, $grant[1], $inherit, $propagation, 'Allow')))
+        }
+        Set-Acl -LiteralPath $installRoot -AclObject $acl
 
-Copy-Item -Path (Join-Path $repoRoot 'src\*.py') -Destination (Join-Path $installRoot 'src') -Force
-$libusb = Join-Path $repoRoot 'src\libusb-1.0.dll'
-if (Test-Path -LiteralPath $libusb) {
-    Copy-Item -LiteralPath $libusb -Destination (Join-Path $installRoot 'src') -Force
-}
-Copy-Item -Path (Join-Path $repoRoot 'tools\*.py') -Destination (Join-Path $installRoot 'tools') -Force
-Write-Note "Installed to $installRoot"
+        Copy-Item -Path (Join-Path $repoRoot 'src\*.py') -Destination (Join-Path $installRoot 'src') -Force
+        $libusb = Join-Path $repoRoot 'src\libusb-1.0.dll'
+        if (Test-Path -LiteralPath $libusb) {
+            Copy-Item -LiteralPath $libusb -Destination (Join-Path $installRoot 'src') -Force
+        }
+        Copy-Item -Path (Join-Path $repoRoot 'tools\*.py') -Destination (Join-Path $installRoot 'tools') -Force
+        Write-Note "Installed to $installRoot"
 
-Write-Step 'Installing the reader service'
-$serviceArguments = $python.Prefix + @($serviceScript, '--startup', 'auto', 'install')
-& $python.Path @serviceArguments
-if ($LASTEXITCODE -ne 0) {
-    $serviceArguments = $python.Prefix + @($serviceScript, '--startup', 'auto', 'update')
-    & $python.Path @serviceArguments
-    if ($LASTEXITCODE -ne 0) { throw "Installing $serviceName failed with exit code $LASTEXITCODE." }
+        Write-Step 'Installing the reader service'
+        $serviceCommand = if (Get-Service -Name $serviceName -ErrorAction SilentlyContinue) { 'update' } else { 'install' }
+        $serviceArguments = $python.Prefix + @($serviceScript, '--startup', 'auto', $serviceCommand)
+        & $python.Path @serviceArguments
+        if ($LASTEXITCODE -ne 0) { throw "Configuring $serviceName ($serviceCommand) failed with exit code $LASTEXITCODE." }
+        Start-Service -Name $serviceName
+        $runningService = Get-Service -Name $serviceName
+        $runningService.WaitForStatus('Running', [TimeSpan]::FromSeconds(15))
+        Start-Sleep -Seconds 2
+        $runningService.Refresh()
+        if ($runningService.Status -ne 'Running') {
+            throw "$serviceName did not stay running (status: $($runningService.Status)). See C:\ProgramData\NfcAuth\service.log."
+        }
+        Write-Note "$serviceName is Running"
+    }
 }
-Start-Service -Name $serviceName
-Write-Note "$serviceName is $((Get-Service -Name $serviceName).Status)"
+finally {
+    Remove-Item -LiteralPath $dllStaged -Force -ErrorAction SilentlyContinue
+}
 
 Write-Step 'Retiring the previous setup'
 $legacyCpKey = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Authentication\Credential Providers\$legacyClsid"

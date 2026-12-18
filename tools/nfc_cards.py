@@ -180,13 +180,20 @@ def _set_credential(windows_user: str) -> str:
     return user
 
 
+def _registered_windows_user(value: str) -> str:
+    user = value.strip()
+    if not user:
+        raise argparse.ArgumentTypeError('--windows-user must not be empty')
+    return user
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description='Manage NFC card registrations')
     subparsers = parser.add_subparsers(dest='command', required=True)
 
     register_parser = subparsers.add_parser('register')
     register_parser.add_argument('--name', required=True)
-    register_parser.add_argument('--windows-user')
+    register_parser.add_argument('--windows-user', required=True, type=_registered_windows_user)
     register_parser.add_argument('--timeout', type=float, default=30)
 
     subparsers.add_parser('list')

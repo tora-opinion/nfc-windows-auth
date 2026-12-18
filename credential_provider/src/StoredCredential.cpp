@@ -1,5 +1,6 @@
 #include "StoredCredential.h"
 
+#include "Diag.h"
 #include "KerbPack.h"
 
 #include <windows.h>
@@ -22,10 +23,20 @@ namespace NfcAuth
         bool CredentialPath(std::wstring* path) noexcept
         {
             PWSTR programData = nullptr;
-            if (FAILED(SHGetKnownFolderPath(FOLDERID_ProgramData, KF_FLAG_DEFAULT,
-                                            nullptr, &programData)) || !programData)
+            const HRESULT folderResult = SHGetKnownFolderPath(
+                FOLDERID_ProgramData, KF_FLAG_DEFAULT, nullptr, &programData);
+            if (FAILED(folderResult) || !programData)
+            {
+                DWORD error = GetLastError();
+                if (HRESULT_FACILITY(folderResult) == FACILITY_WIN32)
+                    error = HRESULT_CODE(folderResult);
+                DiagLog(L"StoredCredential failure_point=CredentialPath hresult=0x%08X last_error=%lu",
+                        static_cast<unsigned int>(folderResult), error);
+                SetLastError(error);
                 return false;
+            }
             bool ok = true;
+            DWORD error = ERROR_SUCCESS;
             try
             {
                 path->assign(programData);
@@ -34,8 +45,15 @@ namespace NfcAuth
             catch (...)
             {
                 ok = false;
+                error = ERROR_NOT_ENOUGH_MEMORY;
             }
             CoTaskMemFree(programData);
+            if (!ok)
+            {
+                DiagLog(L"StoredCredential failure_point=CredentialPath last_error=%lu",
+                        error);
+                SetLastError(error);
+            }
             return ok;
         }
 
@@ -43,30 +61,64 @@ namespace NfcAuth
         {
             HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr,
                                       OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-            if (file == INVALID_HANDLE_VALUE) return false;
+            if (file == INVALID_HANDLE_VALUE)
+            {
+                const DWORD error = GetLastError();
+                DiagLog(L"StoredCredential failure_point=ReadBlob file_open=failed last_error=%lu",
+                        error);
+                SetLastError(error);
+                return false;
+            }
 
             LARGE_INTEGER size{};
-            if (!GetFileSizeEx(file, &size) || size.QuadPart <= 0 ||
-                size.QuadPart > kMaxBlobBytes)
+            if (!GetFileSizeEx(file, &size))
+            {
+                const DWORD error = GetLastError();
+                CloseHandle(file);
+                DiagLog(L"StoredCredential failure_point=ReadBlob file_size=failed last_error=%lu",
+                        error);
+                SetLastError(error);
+                return false;
+            }
+            if (size.QuadPart <= 0 || size.QuadPart > kMaxBlobBytes)
             {
                 CloseHandle(file);
+                DiagLog(L"StoredCredential failure_point=ReadBlob invalid_size=%lld last_error=%lu",
+                        size.QuadPart, static_cast<unsigned long>(ERROR_INVALID_DATA));
+                SetLastError(ERROR_INVALID_DATA);
                 return false;
             }
 
             bool ok = false;
+            DWORD error = ERROR_SUCCESS;
             try
             {
                 blob->resize(static_cast<size_t>(size.QuadPart));
                 DWORD read = 0;
-                ok = ReadFile(file, blob->data(), static_cast<DWORD>(blob->size()),
-                              &read, nullptr) != FALSE &&
-                     read == static_cast<DWORD>(blob->size());
+                const BOOL readResult = ReadFile(
+                    file, blob->data(), static_cast<DWORD>(blob->size()), &read, nullptr);
+                if (!readResult)
+                    error = GetLastError();
+                else if (read != static_cast<DWORD>(blob->size()))
+                    error = ERROR_HANDLE_EOF;
+                ok = readResult != FALSE && read == static_cast<DWORD>(blob->size());
             }
             catch (...)
             {
-                ok = false;
+                error = ERROR_NOT_ENOUGH_MEMORY;
             }
             CloseHandle(file);
+            if (!ok)
+            {
+                if (error == ERROR_SUCCESS) error = ERROR_READ_FAULT;
+                DiagLog(L"StoredCredential failure_point=ReadBlob read=failed last_error=%lu",
+                        error);
+                SetLastError(error);
+            }
+            else
+            {
+                SetLastError(ERROR_SUCCESS);
+            }
             return ok;
         }
 
@@ -119,20 +171,42 @@ namespace NfcAuth
         {
             if (user) user->clear();
             if (password) password->clear();
+            const DWORD error = GetLastError();
+            DiagLog(L"LoadStoredCredential succeeded=0 failure_point=CredentialPath get_last_error=%lu",
+                    error);
+            SetLastError(error);
             return false;
         }
-        return LoadStoredCredentialFromPath(path.c_str(), user, password);
+        const bool loaded = LoadStoredCredentialFromPath(path.c_str(), user, password);
+        const DWORD error = GetLastError();
+        DiagLog(L"LoadStoredCredential succeeded=%u get_last_error=%lu",
+                loaded ? 1u : 0u, error);
+        SetLastError(error);
+        return loaded;
     }
 
     bool LoadStoredCredentialFromPath(const wchar_t* path, std::wstring* user,
                                       std::wstring* password) noexcept
     {
-        if (!path || !user || !password) return false;
+        if (!path || !user || !password)
+        {
+            DiagLog(L"StoredCredential load_succeeded=0 failure_point=Arguments last_error=%lu",
+                    static_cast<unsigned long>(ERROR_INVALID_PARAMETER));
+            SetLastError(ERROR_INVALID_PARAMETER);
+            return false;
+        }
         user->clear();
         password->clear();
 
         std::vector<BYTE> blob;
-        if (!ReadBlob(path, &blob)) return false;
+        if (!ReadBlob(path, &blob))
+        {
+            const DWORD error = GetLastError();
+            DiagLog(L"StoredCredential load_succeeded=0 failure_point=ReadBlob get_last_error=%lu",
+                    error);
+            SetLastError(error);
+            return false;
+        }
 
         DATA_BLOB input{ static_cast<DWORD>(blob.size()), blob.data() };
         DATA_BLOB entropy{ static_cast<DWORD>(sizeof(kEntropy) - 1),
@@ -140,7 +214,11 @@ namespace NfcAuth
         DATA_BLOB output{};
         if (!CryptUnprotectData(&input, nullptr, &entropy, nullptr, nullptr, 0, &output))
         {
+            const DWORD error = GetLastError();
             SecureZeroMemory(blob.data(), blob.size());
+            DiagLog(L"StoredCredential load_succeeded=0 failure_point=CryptUnprotectData dpapi_error_code=%lu get_last_error=%lu",
+                    error, error);
+            SetLastError(error);
             return false;
         }
 
@@ -155,7 +233,14 @@ namespace NfcAuth
             user->clear();
             SecureZeroPassword(*password);
             password->clear();
+            DiagLog(L"StoredCredential load_succeeded=0 failure_point=ParseRecord last_error=%lu",
+                    static_cast<unsigned long>(ERROR_INVALID_DATA));
+            SetLastError(ERROR_INVALID_DATA);
+            return false;
         }
-        return parsed;
+        DiagLog(L"StoredCredential load_succeeded=1 get_last_error=%lu",
+                static_cast<unsigned long>(ERROR_SUCCESS));
+        SetLastError(ERROR_SUCCESS);
+        return true;
     }
 }

@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <objidl.h>
 #include <credentialprovider.h>
+#include <vector>
 
 namespace NfcAuth
 {
@@ -42,13 +43,15 @@ namespace NfcAuth
 
     private:
         ~Provider() noexcept;
-        HRESULT EnsureCredential() noexcept;
+        void ClearCredentials() noexcept;
+        HRESULT EnsureCredentials() noexcept;
 
         LONG refCount_;
         CREDENTIAL_PROVIDER_USAGE_SCENARIO scenario_;
         ICredentialProviderEvents* events_;
         UINT_PTR adviseContext_;
         ICredentialProviderUserArray* users_;
-        Credential* credential_;
+        std::vector<Credential*> credentials_;
+        bool credentialsReady_;
     };
 }
